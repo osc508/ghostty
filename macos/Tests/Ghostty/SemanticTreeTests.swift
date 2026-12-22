@@ -37,7 +37,7 @@ struct SemanticTreeTests {
             perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
             isFocused: { program.isFocused }
         ))
-        presenter.later = { $0() }
+        presenter.later = { $1() }
         presenter.post = { element, notification, info in
             if let text = info?[.announcement] as? String { program.announced.append(text) }
             program.posted.append((element as AnyObject, notification))
@@ -197,13 +197,97 @@ struct SemanticTreeTests {
         // Not if the focus has already left by the time it would be said.
         program.isFocused = true
         var waiting: [() -> Void] = []
-        presenter.later = { waiting.append($0) }
+        presenter.later = { waiting.append($1) }
         try show(nodes("alertdialog", named), focus: 2)
         try show(nodes("alertdialog", named), focus: 5)
         #expect(waiting.count == 1 && program.announced == [])
         try show(nodes("alertdialog", named), focus: 2)
         waiting.forEach { $0() }
         #expect(program.announced == [])
+    }
+
+    @Test func newNamesAreSaidWhereTheUserIs() throws {
+        var time = 100.0, keyAt = 0.0
+        var waiting: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { waiting.append((time + $0, $1)) }
+        /// Lets time pass, and returns what was said.
+        func wait(_ seconds: Double) -> [String] {
+            program.announced = []
+            let end = time + seconds
+            while let next = waiting.indices.filter({ waiting[$0].at <= end }).min(by: { waiting[$0].at < waiting[$1].at }) {
+                let timer = waiting.remove(at: next)
+                time = timer.at
+                timer.run()
+            }
+            time = end
+            return program.announced
+        }
+        func button(_ label: String, _ fields: [String: Any] = [:], focus: Int = 2) throws {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, "button", ["label": label].merging(fields) { $1 }),
+                      node(3, "button", ["label": "Other"])], focus: focus)
+        }
+
+        try button("Pause")
+        #expect(wait(10) == [])
+        try button("Play")
+        #expect(program.announced == [])
+        #expect(wait(1) == ["Play"])
+        // Not again, and not when it's back before it would be said.
+        try button("Play", ["description": "Space"])
+        #expect(wait(10) == [])
+        try button("Pause", ["description": "Space"])
+        try button("Play", ["description": "Space"])
+        #expect(wait(10) == [])
+        // Nor where the user isn't, or when the focus moves there with it.
+        try button("Stop", focus: 3)
+        #expect(wait(10) == [])
+        try button("Start", focus: 2)
+        #expect(wait(10) == [])
+        try button("Stop", focus: 2)
+        try button("Stop", focus: 3)
+        #expect(wait(10) == [])
+
+        // A name that never settles is said now and then, with the last one said.
+        try button("0%")
+        _ = wait(10)
+        var said: [String] = []
+        for i in 1...100 {
+            try button("\(i)%")
+            said += wait(0.1)
+        }
+        said += wait(10)
+        #expect(said.count == 3 && said.last == "100%")
+        // Keys make it quicker, also for one that's already waiting.
+        try button("a")
+        #expect(wait(1) == ["a"])
+        try button("b")
+        #expect(wait(1) == [])
+        keyAt = time
+        try button("c")
+        #expect(wait(0.2) == ["c"])
+        #expect(wait(10) == [])
+
+        // A row that has another item in it, focused or current.
+        func rows(_ field: String, _ label: String, _ pos: Int) throws {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, field, ["label": "Find", "controls": [3], "active": 4]),
+                      node(3, "listbox", ["children": [4]]), node(4, "option", ["label": label, "pos": pos, "size": 9])], focus: 2)
+        }
+        for field in ["searchbox", "listbox"] {
+            try rows(field, "cedar", 3)
+            _ = wait(10)
+            try rows(field, "dune", 4)
+            #expect(wait(1) == ["dune, 4 of 9"])
+            _ = wait(10)
+        }
+
+        // Live regions already say it.
+        try button("Low", ["live": "polite"])
+        _ = wait(10)
+        try button("High", ["live": "polite"])
+        #expect(program.announced == ["High"])
+        #expect(wait(10) == [])
     }
 
     @Test func hiddenNodesAreLeftOut() throws {

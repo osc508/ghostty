@@ -277,6 +277,70 @@ enum SemanticText {
     }
 }
 
+/// Decides when to say that a node the user is at has a new name. Such a node
+/// keeps its element, so nothing makes the platform read it again.
+struct SemanticRenames {
+    /// What a screen reader says about a node, apart from its state.
+    struct Text: Equatable {
+        let role: String
+        let name: String
+        let value: String?
+        let help: String?
+
+        /// The name, and what else is new along with it.
+        func news(since old: Text) -> String {
+            [name, value == old.value ? nil : value, help == old.help ? nil : help]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+        }
+    }
+
+    /// Lets VoiceOver begin on a focused element first, as with dialogs, and
+    /// lets an update that comes in parts arrive.
+    static let delay: TimeInterval = 0.15
+    /// The least time between two, after a key press and without one. Names that
+    /// change by themselves, such as a percentage, would never stop talking.
+    static let gapAfterKey: TimeInterval = 0.5
+    static let gap: TimeInterval = 5
+
+    private var known: [UInt32: Text] = [:]
+    private var saidAt = -TimeInterval.infinity
+    private var due: TimeInterval?
+
+    /// Takes the nodes the user is at now, and returns how long to wait before
+    /// calling `say`, if there's something new to wait for.
+    mutating func update(_ nodes: [UInt32: Text], now: TimeInterval, keyAt: TimeInterval) -> TimeInterval? {
+        // The user went elsewhere, so what was said before is over.
+        if known.keys.allSatisfy({ nodes[$0] == nil }) { saidAt = -.infinity }
+        // The platform reads a node when the user gets to it.
+        known = nodes.reduce(into: [:]) { result, node in
+            let old = known[node.key]
+            result[node.key] = old?.role == node.value.role ? old : node.value
+        }
+        guard nodes.contains(where: { known[$0.key]?.name != $0.value.name }) else { return nil }
+        let next = max(now + Self.delay, saidAt + (keyAt > saidAt ? Self.gapAfterKey : Self.gap))
+        // A key press can bring it forward, and then the later call does nothing.
+        if let due, due <= next { return nil }
+        due = next
+        return next - now
+    }
+
+    /// What to say, given what the nodes say by now.
+    mutating func say(_ nodes: [UInt32: Text], now: TimeInterval) -> [String] {
+        // Timers may be a little early.
+        guard let due, now >= due - 0.01 else { return [] }
+        self.due = nil
+        var said: [String] = []
+        for (id, text) in nodes.sorted(by: { $0.key < $1.key }) {
+            guard let old = known[id], old.role == text.role, old.name != text.name else { continue }
+            known[id] = text
+            let news = text.news(since: old)
+            if !news.isEmpty { said.append(news) }
+        }
+        if !said.isEmpty { saidAt = now }
+        return said
+    }
+}
+
 /// Presents a program's OSC 508 tree to assistive technology, in place of or
 /// beside the text of the surface it runs in.
 class SemanticTreePresenter {
@@ -305,11 +369,17 @@ class SemanticTreePresenter {
         NSAccessibility.post(element: $0, notification: $1, userInfo: $2)
     }
 
-    /// Runs something once VoiceOver has noticed that the focus moved. At 300 ms
-    /// it sometimes says nothing. Tests replace it.
-    var later: (@escaping () -> Void) -> Void = {
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: $0)
+    /// Runs something after some seconds. Tests replace it, and the clocks.
+    var later: (TimeInterval, @escaping () -> Void) -> Void = {
+        DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1)
     }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// How long ago a key was pressed. VoiceOver's own keys count too.
+    var sinceKey: () -> TimeInterval = {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+    }
+
+    private var renames = SemanticRenames()
 
     init(view: NSView, source: Source) {
         self.view = view
@@ -393,13 +463,18 @@ class SemanticTreePresenter {
         return found
     }
 
+    private func texts(_ ids: [UInt32]) -> String {
+        ids.compactMap { elements[$0]?.node }.map { text(of: $0) }.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    private func name(of node: Ghostty.SemanticTree.Node) -> String {
+        node.label ?? texts(node.labelledBy)
+    }
+
     /// What to say about a dialog when the focus moves into it. Browsers have
     /// VoiceOver say the same, in the same order.
     private func introduction(of dialog: Ghostty.SemanticTree.Node) -> String {
-        func texts(_ ids: [UInt32]) -> String {
-            ids.compactMap { elements[$0]?.node }.map { text(of: $0) }.filter { !$0.isEmpty }.joined(separator: ", ")
-        }
-        var parts = [dialog.label ?? texts(dialog.labelledBy)]
+        var parts = [name(of: dialog)]
         if dialog.role == "alertdialog" { parts.append(dialog.description ?? texts(dialog.describedBy)) }
         parts.append(NSAccessibility.Role.window.description(with: .dialog) ?? "dialog")
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
@@ -522,6 +597,7 @@ class SemanticTreePresenter {
             oldFocus: oldFocus, oldItem: oldItem
         )
         introduceDialog(oldDialogs: oldDialogs)
+        announceRenames()
         announceChanges(from: old == nil ? nil : oldText)
         announceRequests()
     }
@@ -592,10 +668,45 @@ class SemanticTreePresenter {
               !oldDialogs.contains(where: { $0 === dialog })
         else { return }
         // VoiceOver cuts off an announcement when it starts on the element that
-        // has the focus. One that comes once it has started waits its turn.
-        later { [weak self, weak dialog] in
+        // has the focus. One that comes once it has started waits its turn. After
+        // 300 ms it sometimes says nothing.
+        later(0.15) { [weak self, weak dialog] in
             guard let self, let dialog, dialogs(around: focused).first === dialog else { return }
             announce(introduction(of: dialog.node), assertive: false)
+        }
+    }
+
+    /// What the nodes that the user is at say: the focused one, and the current
+    /// item of a text field. Live regions are announced anyway.
+    private func textsAtUser() -> [UInt32: SemanticRenames.Text] {
+        guard let focus = focused else { return [:] }
+        var texts: [UInt32: SemanticRenames.Text] = [:]
+        for element in [focus, activeItem(of: focus.node)].compactMap({ $0 }) where !isLive(element) {
+            let node = element.node
+            texts[node.id] = .init(
+                role: node.role, name: name(of: node),
+                value: node.isTextField || node.protected || node.num != nil ? nil : node.value, help: node.help)
+        }
+        return texts
+    }
+
+    private func isLive(_ element: SemanticTreeElement) -> Bool {
+        var next: SemanticTreeElement? = element
+        while let element = next {
+            if element.node.liveness != .off { return true }
+            next = element.node.id == snapshot?.tree.root ? nil : element.parentID.flatMap { elements[$0] }
+        }
+        return false
+    }
+
+    /// Say so when a node that the user is at gets another name. The platform
+    /// is told, but VoiceOver keeps quiet about it.
+    private func announceRenames() {
+        let time = now()
+        guard let wait = renames.update(textsAtUser(), now: time, keyAt: time - sinceKey()) else { return }
+        later(wait) { [weak self] in
+            guard let self else { return }
+            for text in renames.say(textsAtUser(), now: now()) { announce(text, assertive: false) }
         }
     }
 
