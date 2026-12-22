@@ -97,6 +97,7 @@ extension Ghostty {
             let row: Int?
             let col: Int?
             let live: String?
+            let controls: [UInt32]
             let active: UInt32?
             let sel: Selection?
             let bounds: [Int]?
@@ -126,7 +127,7 @@ extension Ghostty.SemanticTree.Node {
     }
 
     var isTextField: Bool {
-        role == "textbox" || role == "searchbox" || (role == "combobox" && value != nil && !readonly)
+        role == "textbox" || role == "searchbox" || (role == "combobox" && (value != nil || sel != nil) && !readonly)
     }
 
     var liveness: Live {
@@ -346,6 +347,13 @@ class SemanticTreePresenter {
         elements[id]
     }
 
+    /// The item that's current while the user types in a text field, such as
+    /// the selected result of a search.
+    func activeItem(of node: Ghostty.SemanticTree.Node) -> SemanticTreeElement? {
+        guard node.isTextField, let item = node.active.flatMap({ elements[$0] }), !item.node.hidden else { return nil }
+        return item
+    }
+
     func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
         node.children.compactMap { elements[$0] }.filter { !$0.node.hidden }
     }
@@ -424,6 +432,7 @@ class SemanticTreePresenter {
         let old = snapshot
         let oldElements = elements
         let oldFocus = focused
+        let oldItem = oldFocus.flatMap { activeItem(of: $0.node) }
         let oldNodes = elements.mapValues { $0.node }
         let oldText = liveText()
 
@@ -452,7 +461,7 @@ class SemanticTreePresenter {
             }
         }
 
-        notify(old: old, oldElements: oldElements, oldNodes: oldNodes, oldFocus: oldFocus)
+        notify(old: old, oldElements: oldElements, oldNodes: oldNodes, oldFocus: oldFocus, oldItem: oldItem)
         announceChanges(from: old == nil ? nil : oldText)
         announceRequests()
     }
@@ -461,7 +470,8 @@ class SemanticTreePresenter {
         old: Ghostty.SemanticTree?,
         oldElements: [UInt32: SemanticTreeElement],
         oldNodes: [UInt32: Ghostty.SemanticTree.Node],
-        oldFocus: SemanticTreeElement?
+        oldFocus: SemanticTreeElement?,
+        oldItem: SemanticTreeElement?
     ) {
         guard let view, old != nil || snapshot != nil else { return }
 
@@ -493,6 +503,11 @@ class SemanticTreePresenter {
         let focus = focused
         if focus !== oldFocus, surfaceIsFocused {
             post(focus ?? view, .focusedUIElementChanged, nil)
+        }
+        // The focus stays in the field, where the user is typing, so this is
+        // how browsers say that another item is current.
+        if let focus, let item = activeItem(of: focus.node), item !== oldItem, surfaceIsFocused {
+            post(focus, .selectedChildrenChanged, nil)
         }
     }
 

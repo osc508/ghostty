@@ -223,6 +223,24 @@ struct SemanticTreeTests {
         #expect(presenter.focused === (try element(1)))
     }
 
+    @Test func textFieldsReportTheirActiveItemAsSelected() throws {
+        let list = node(4, "listbox", ["children": [2, 3]])
+        let items = [node(2, "option"), node(3, "option", ["selected": true]), list]
+        // An empty value can be left out, so the caret also makes it a field.
+        let fields: [(String, [String: Any])] = [
+            ("searchbox", [:]), ("combobox", ["value": ""]), ("combobox", ["sel": ["anchor": 0, "focus": 0]]),
+        ]
+        for (role, extra) in fields {
+            let field = extra.merging(["children": [4], "controls": [4], "active": 3]) { $1 }
+            try show([node(1, role, field)] + items)
+            #expect(presenter.focused === (try element(1)))
+            #expect(try element(1).accessibilitySelectedChildren() as? [SemanticTreeElement] == [try element(3)])
+            #expect(try element(1).accessibilityLinkedUIElements() as? [SemanticTreeElement] == [try element(4)])
+        }
+        try show([node(1, "searchbox", ["children": [4], "active": 9])] + items)
+        #expect(try element(1).accessibilitySelectedChildren()?.isEmpty == true)
+    }
+
     @Test func everyRoleInTheSpecIsMapped() {
         let roles = """
         region heading text separator toolbar document log status alert timer image note code terminal \

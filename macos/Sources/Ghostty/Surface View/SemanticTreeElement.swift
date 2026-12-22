@@ -87,7 +87,17 @@ class SemanticTreeElement: NSAccessibilityElement {
     // MARK: State
 
     override func isAccessibilitySelected() -> Bool { node.selected ?? false }
-    override func accessibilitySelectedChildren() -> [Any]? { elements.filter { $0.node.selected == true } }
+
+    override func accessibilitySelectedChildren() -> [Any]? {
+        if let item = presenter?.activeItem(of: node) { return [item] }
+        return elements.filter { $0.node.selected == true }
+    }
+
+    /// The list that a search field filters, for example.
+    override func accessibilityLinkedUIElements() -> [Any]? {
+        node.controls.compactMap { presenter?.element($0) }
+    }
+
     override func isAccessibilityExpanded() -> Bool { node.expanded ?? false }
 
     override func setAccessibilityExpanded(_ expanded: Bool) {
