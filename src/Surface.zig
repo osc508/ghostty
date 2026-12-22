@@ -1191,6 +1191,16 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             try self.selectionScrollTick();
         },
 
+        .semantic_tree_changed => {
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .semantic_tree_changed,
+                {},
+            ) catch |err| {
+                log.warn("apprt failed semantic_tree_changed notification err={}", .{err});
+            };
+        },
+
         .start_command => {
             self.command_timer = .now(global.io(), .awake);
         },
@@ -6729,6 +6739,90 @@ fn presentSurface(self: *Surface) !void {
         .present_terminal,
         {},
     );
+}
+
+/// Say whether anything, such as a screen reader, wants the trees that
+/// programs send with OSC 508. Until something does, programs aren't asked
+/// for them.
+pub fn setSemanticTreeWanted(self: *Surface, wanted: bool) !void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    const endpoint = &self.io.terminal_stream.handler.semantic_tree;
+    try endpoint.session.setWanted(wanted, termio.StreamHandler.semanticTreeNow());
+    if (try endpoint.takeReplies(self.alloc)) |bytes| {
+        defer self.alloc.free(bytes);
+        // This isn't input, so it's sent in readonly mode too.
+        self.io.queueMessage(try .writeReq(self.alloc, bytes), .locked);
+    }
+}
+
+/// A program's OSC 508 tree, copied so that it can be read without a lock.
+pub const SemanticTreeSnapshot = struct {
+    tree: terminal.osc508.Tree.Snapshot,
+    accepts: terminal.osc508.Accepts,
+    /// Where the cells are, in pixels, so that bounds can be turned into
+    /// positions.
+    grid: struct {
+        x: u32,
+        y: u32,
+        cell_width: u32,
+        cell_height: u32,
+        cursor_row: terminal.size.CellCountInt,
+    },
+};
+
+/// The program's OSC 508 tree, or null if it has none. Everything in it is
+/// allocated with `arena`.
+pub fn semanticTreeSnapshot(self: *Surface, arena: Allocator) !?SemanticTreeSnapshot {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    const session = &self.io.terminal_stream.handler.semantic_tree.session;
+    const tree = if (session.tree) |*v| v else return null;
+    const accepts: terminal.osc508.Accepts = if (self.readonly) .{} else session.accepts;
+    return .{
+        .tree = try tree.snapshot(arena),
+        .accepts = accepts,
+        .grid = .{
+            .x = self.size.padding.left,
+            .y = self.size.padding.top,
+            .cell_width = self.size.cell.width,
+            .cell_height = self.size.cell.height,
+            .cursor_row = self.io.terminal.screens.active.cursor.y,
+        },
+    };
+}
+
+/// Take what the program has asked to have announced. Everything in the
+/// result is allocated with `arena`.
+pub fn takeSemanticTreeAnnouncements(
+    self: *Surface,
+    arena: Allocator,
+) Allocator.Error![]const terminal.osc508.Announcement {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    const session = &self.io.terminal_stream.handler.semantic_tree.session;
+    const result = try arena.dupe(terminal.osc508.Announcement, session.announcements.items);
+    for (result) |*a| a.text = try arena.dupe(u8, a.text);
+    session.clearAnnouncements();
+    return result;
+}
+
+/// Ask the program to do something with a node in its tree. Returns false
+/// if the node doesn't offer the action, or the program can't be sent it.
+pub fn semanticTreeAction(
+    self: *Surface,
+    node: u32,
+    action: terminal.osc508.Action,
+) !bool {
+    if (self.readonly) return false;
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    const endpoint = &self.io.terminal_stream.handler.semantic_tree;
+    if (!try endpoint.session.act(node, action)) return false;
+    const bytes = try endpoint.takeReplies(self.alloc) orelse return false;
+    defer self.alloc.free(bytes);
+    self.queueIo(try .writeReq(self.alloc, bytes), .locked);
+    return true;
 }
 
 /// Get information about the process(es) running within the surface. Returns

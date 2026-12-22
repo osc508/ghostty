@@ -786,6 +786,7 @@ pub const Application = extern struct {
 
             // GTK has no accessibility consumer for this yet.
             .selection_changed => {},
+            .semantic_tree_changed => {},
 
             .scrollbar => Action.scrollbar(target, value),
 

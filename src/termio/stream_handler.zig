@@ -84,6 +84,13 @@ pub const StreamHandler = struct {
     /// transaction, if any.
     kitty_clipboard_write: ?*terminal.kitty.clipboard.WriteState = null,
 
+    /// The program's OSC 508 session, which describes its interface to
+    /// assistive technology.
+    semantic_tree: terminal.osc508.Endpoint,
+
+    /// Whether programs may start one.
+    semantic_tree_enabled: bool,
+
     /// This is set to true when a message was written to the termio
     /// mailbox. This can be used by callers to determine if they need
     /// to wake up the termio thread.
@@ -103,6 +110,7 @@ pub const StreamHandler = struct {
         self.dcs.deinit();
         self.kittyClipboardWriteAbort();
         self.kitty_clipboard_grants.deinit(self.alloc);
+        self.semantic_tree.deinit();
         if (comptime tmux_enabled) tmux: {
             const viewer = self.tmux_viewer orelse break :tmux;
             viewer.deinit();
@@ -125,6 +133,8 @@ pub const StreamHandler = struct {
         self.clipboard_write_limit = config.clipboard_write_limit;
         self.enquiry_response = config.enquiry_response;
         self.xt_checksum_report = config.xt_checksum_report;
+        self.semantic_tree_enabled = config.semantic_tree;
+        if (!config.semantic_tree) self.semanticTreeEnd();
         self.terminal.setDefaultCursorStyle(config.cursor_style);
         self.terminal.setDefaultCursorBlink(config.cursor_blink);
         self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
@@ -291,7 +301,10 @@ pub const StreamHandler = struct {
             .back_index => self.terminal.backIndex(),
             .forward_index => self.terminal.forwardIndex(),
             .full_reset => try self.fullReset(),
-            .soft_reset => self.terminal.softReset(),
+            .soft_reset => {
+                self.terminal.softReset();
+                self.semanticTreeEnd();
+            },
             .set_mode => try self.setMode(value.mode, true),
             .reset_mode => try self.setMode(value.mode, false),
             .save_mode => self.terminal.modes.save(value.mode),
@@ -383,6 +396,8 @@ pub const StreamHandler = struct {
             .apc_put => self.apc.feed(self.alloc, value),
             .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
             .kitty_clipboard => try self.kittyClipboard(value),
+            .semantic_tree => try self.semanticTreeSequence(value),
+            .semantic_tree_mode => try self.semanticTreeMode(value),
 
             // Unimplemented
             .title_push,
@@ -605,6 +620,12 @@ pub const StreamHandler = struct {
     }
 
     fn requestModeUnknown(self: *StreamHandler, mode_raw: u16, ansi: bool) !void {
+        if (!ansi and self.semantic_tree_enabled) if (terminal.osc508.Endpoint.Mode.fromInt(mode_raw)) |mode| {
+            if (self.semantic_tree.supports(mode)) return self.sendModeReport(.{
+                .tag = .{ .value = mode_raw },
+                .state = if (self.semantic_tree.getMode(mode)) .set else .reset,
+            });
+        };
         self.sendModeReport(self.terminal.modes.getReport(.{ .value = mode_raw, .ansi = ansi }));
     }
 
@@ -707,14 +728,17 @@ pub const StreamHandler = struct {
 
             .alt_screen_legacy => {
                 try self.terminal.switchScreenMode(.@"47", enabled);
+                self.semanticTreeScreenChanged();
             },
 
             .alt_screen => {
                 try self.terminal.switchScreenMode(.@"1047", enabled);
+                self.semanticTreeScreenChanged();
             },
 
             .alt_screen_save_cursor_clear_enter => {
                 try self.terminal.switchScreenMode(.@"1049", enabled);
+                self.semanticTreeScreenChanged();
             },
 
             // Mode 1048 is xterm's conditional save cursor depending
@@ -752,6 +776,8 @@ pub const StreamHandler = struct {
             // forever.
             .synchronized_output => {
                 if (enabled) self.messageWriter(.{ .start_synchronized_output = {} });
+                try self.semanticTreeSynchronize();
+                try self.semanticTreeFlush();
             },
 
             .linefeed => {
@@ -968,6 +994,7 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
     ) !void {
         self.terminal.fullReset();
+        self.semanticTreeEnd();
         try self.setMouseShape(.text);
 
         // Full reset clears Kitty clipboard session grants.
@@ -1542,14 +1569,18 @@ pub const StreamHandler = struct {
                 };
 
                 self.surfaceMessageWriter(.{ .stop_command = code });
+                self.semanticTreeEnd();
             },
+
+            // The shell is back, so whatever it ran has gone.
+            .fresh_line_new_prompt,
+            .new_command,
+            => self.semanticTreeEnd(),
 
             // Handled by Terminal, no special handling by us
             .end_prompt_start_input,
             .end_prompt_start_input_terminate_eol,
             .fresh_line,
-            .fresh_line_new_prompt,
-            .new_command,
             .prompt_start,
             => {},
         }
@@ -1557,6 +1588,71 @@ pub const StreamHandler = struct {
         // We do this last so failures are still processed correctly
         // above.
         try self.terminal.semanticPrompt(cmd);
+    }
+
+    fn semanticTreeMode(
+        self: *StreamHandler,
+        value: Stream.Action.SemanticTreeMode,
+    ) !void {
+        if (!self.semantic_tree_enabled) return;
+        const was_enabled = self.semantic_tree.getMode(.session);
+        try self.semantic_tree.setMode(value.mode, value.enabled, .{
+            .alt_screen = self.terminal.screens.active_key == .alternate,
+        }, semanticTreeNow());
+        if (!was_enabled and self.semantic_tree.getMode(.session)) {
+            self.messageWriter(.semantic_tree_started);
+        }
+        try self.semanticTreeFlush();
+    }
+
+    fn semanticTreeSequence(
+        self: *StreamHandler,
+        value: Stream.Action.SemanticTree,
+    ) !void {
+        try self.semanticTreeSynchronize();
+        try self.semantic_tree.inband.sequence(&self.semantic_tree.session, .{
+            .len = value.len,
+            .params = value.params,
+            .payload = value.payload,
+        }, semanticTreeNow());
+        try self.semanticTreeFlush();
+    }
+
+    /// Hold updates back while output is synchronized, and apply them when
+    /// it isn't any more, so trees match what's on the screen.
+    pub fn semanticTreeSynchronize(self: *StreamHandler) !void {
+        const enabled = self.terminal.modes.get(.synchronized_output);
+        if (self.semantic_tree.inband.synchronized == enabled) return;
+        try self.semantic_tree.inband.setSynchronized(&self.semantic_tree.session, enabled);
+    }
+
+    fn semanticTreeScreenChanged(self: *StreamHandler) void {
+        self.semantic_tree.screenChanged(self.terminal.screens.active_key == .alternate);
+        self.semanticTreeNotify();
+    }
+
+    fn semanticTreeEnd(self: *StreamHandler) void {
+        self.semantic_tree.end();
+        self.semanticTreeNotify();
+    }
+
+    /// Send what the session has to say to the program and the surface.
+    fn semanticTreeFlush(self: *StreamHandler) !void {
+        if (try self.semantic_tree.takeReplies(self.alloc)) |bytes| {
+            defer self.alloc.free(bytes);
+            self.messageWriter(try .writeReq(self.alloc, bytes));
+        }
+        self.semanticTreeNotify();
+    }
+
+    /// Tell the surface if there's a new tree or an announcement.
+    pub fn semanticTreeNotify(self: *StreamHandler) void {
+        if (!self.semantic_tree.takeChanged()) return;
+        self.surfaceMessageWriter(.semantic_tree_changed);
+    }
+
+    pub fn semanticTreeNow() u64 {
+        return @intCast(std.Io.Timestamp.now(global.io(), .awake).toMilliseconds());
     }
 
     fn reportPwd(self: *StreamHandler, url: []const u8) !void {

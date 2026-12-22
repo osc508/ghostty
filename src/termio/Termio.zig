@@ -193,6 +193,7 @@ pub const DerivedConfig = struct {
     clipboard_write: configpkg.ClipboardAccess,
     clipboard_write_limit: usize,
     enquiry_response: []const u8,
+    semantic_tree: bool,
     xt_checksum_report: bool,
     xt_checksum_extension: terminalpkg.xt_checksum.Flags,
     conditional_state: configpkg.ConditionalState,
@@ -232,6 +233,7 @@ pub const DerivedConfig = struct {
             .clipboard_write = config.@"clipboard-write",
             .clipboard_write_limit = config.@"clipboard-write-limit-bytes".value,
             .enquiry_response = try alloc.dupe(u8, config.@"enquiry-response"),
+            .semantic_tree = config.@"semantic-tree",
             .xt_checksum_report = config.@"vt-xt-checksum-report",
             .xt_checksum_extension = xtChecksumFlags(config.@"vt-xt-checksum-extension"),
             .conditional_state = config._conditional_state,
@@ -325,6 +327,14 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .clipboard_write_limit = opts.config.clipboard_write_limit,
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
+        .semantic_tree = .init(alloc, .{
+            // GTK has no public API for assistive technology to act on
+            // anything but a widget.
+            .numeric_actions = apprt.runtime != apprt.gtk,
+            .text_actions = apprt.runtime != apprt.gtk,
+            .bounds = true,
+        }),
+        .semantic_tree_enabled = opts.config.semantic_tree,
     };
 
     const thread_enter_state = try ThreadEnterState.create(
@@ -556,6 +566,9 @@ pub fn resize(
         if (self.terminal.modes.get(.in_band_size_reports)) {
             try self.sizeReportLocked(td, .mode_2048);
         }
+
+        // Resizing turns off synchronized output.
+        try self.semanticTreeUpdateLocked(td);
     }
 
     // Mail the renderer so that it can update the GPU and re-render
@@ -594,11 +607,37 @@ fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeRe
 
 /// Reset the synchronized output mode. This is usually called by timer
 /// expiration from the termio thread.
-pub fn resetSynchronizedOutput(self: *Termio) void {
+pub fn resetSynchronizedOutput(self: *Termio, td: *ThreadData) !void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     self.terminal.modes.set(.synchronized_output, false);
     self.renderer_wakeup.notify() catch {};
+    try self.semanticTreeUpdateLocked(td);
+}
+
+/// Look after an OSC 508 session. The termio thread calls this when one
+/// starts and then every second. Returns false once the session has ended.
+pub fn semanticTreePoll(self: *Termio, td: *ThreadData) !bool {
+    const foreground = self.getProcessInfo(.foreground_pid);
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    const endpoint = &self.terminal_stream.handler.semantic_tree;
+    try endpoint.poll(foreground, StreamHandler.semanticTreeNow());
+    try self.semanticTreeUpdateLocked(td);
+    return endpoint.session.enabled;
+}
+
+/// Apply any updates whose frame is done, and pass on what changed. This
+/// must only be called from the termio thread, because it writes to the
+/// pty directly: waiting for room in our own mailbox would never end.
+fn semanticTreeUpdateLocked(self: *Termio, td: *ThreadData) !void {
+    const handler = &self.terminal_stream.handler;
+    try handler.semanticTreeSynchronize();
+    if (try handler.semantic_tree.takeReplies(self.alloc)) |bytes| {
+        defer self.alloc.free(bytes);
+        try self.queueWrite(td, bytes, false);
+    }
+    handler.semanticTreeNotify();
 }
 
 /// Clear the screen.

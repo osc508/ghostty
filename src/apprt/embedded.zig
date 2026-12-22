@@ -2164,6 +2164,66 @@ pub const CAPI = struct {
         return .fromSlice(copy);
     }
 
+    /// Say whether anything wants the trees programs send with OSC 508.
+    export fn ghostty_surface_set_semantic_tree_wanted(surface: *Surface, wanted: bool) void {
+        surface.core_surface.setSemanticTreeWanted(wanted) catch |err| {
+            log.warn("error setting semantic tree wanted err={}", .{err});
+        };
+    }
+
+    /// The program's OSC 508 tree as JSON, or an empty string if it has
+    /// none. Free it with ghostty_string_free.
+    export fn ghostty_surface_semantic_tree(surface: *Surface) String {
+        const json = semanticTreeJson(&surface.core_surface) catch |err| {
+            log.warn("error reading semantic tree err={}", .{err});
+            return .empty;
+        };
+        return .fromSlice(json orelse return .empty);
+    }
+
+    fn semanticTreeJson(core_surface: *CoreSurface) !?[]u8 {
+        var arena: std.heap.ArenaAllocator = .init(global.alloc());
+        defer arena.deinit();
+        const snapshot = try core_surface.semanticTreeSnapshot(arena.allocator()) orelse return null;
+        return try std.json.Stringify.valueAlloc(global.alloc(), snapshot, .{});
+    }
+
+    /// Take what the program wants announced, as a JSON array, or an empty
+    /// string if there's nothing. Free it with ghostty_string_free.
+    export fn ghostty_surface_semantic_tree_announcements(surface: *Surface) String {
+        const json = semanticTreeAnnouncementsJson(&surface.core_surface) catch |err| {
+            log.warn("error reading announcements err={}", .{err});
+            return .empty;
+        };
+        return .fromSlice(json orelse return .empty);
+    }
+
+    fn semanticTreeAnnouncementsJson(core_surface: *CoreSurface) !?[]u8 {
+        var arena: std.heap.ArenaAllocator = .init(global.alloc());
+        defer arena.deinit();
+        const announcements = try core_surface.takeSemanticTreeAnnouncements(arena.allocator());
+        if (announcements.len == 0) return null;
+        return try std.json.Stringify.valueAlloc(global.alloc(), announcements, .{});
+    }
+
+    /// Ask the program to act on a node in its OSC 508 tree. The action is
+    /// JSON, such as `{"do":"click"}` or `{"do":"custom","data":{"id":1}}`.
+    /// Returns false if it couldn't be sent.
+    export fn ghostty_surface_semantic_tree_action(
+        surface: *Surface,
+        node: u32,
+        ptr: [*]const u8,
+        len: usize,
+    ) bool {
+        var arena: std.heap.ArenaAllocator = .init(global.alloc());
+        defer arena.deinit();
+        const action = terminal.osc508.Action.parse(arena.allocator(), ptr[0..len]) catch return false;
+        return surface.core_surface.semanticTreeAction(node, action orelse return false) catch |err| {
+            log.warn("error sending semantic tree action err={}", .{err});
+            return false;
+        };
+    }
+
     /// Update the color scheme of the surface.
     export fn ghostty_surface_set_color_scheme(surface: *Surface, scheme_raw: c_int) void {
         const scheme = std.enums.fromInt(apprt.ColorScheme, scheme_raw) orelse return;

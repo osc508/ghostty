@@ -76,6 +76,10 @@ pub const Message = union(enum) {
     /// period of time so that a bad actor can't hang the terminal.
     start_synchronized_output: void,
 
+    /// A program started an OSC 508 session. This starts the timer that
+    /// retries requests and notices when the program has gone.
+    semantic_tree_started: void,
+
     /// Enable or disable linefeed mode (mode 20).
     linefeed_mode: bool,
 

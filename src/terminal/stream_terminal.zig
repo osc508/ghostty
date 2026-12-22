@@ -847,6 +847,8 @@ pub const Handler = struct {
 
             // Have no terminal-modifying effect
             .title_push,
+            .semantic_tree,
+            .semantic_tree_mode,
             .title_pop,
             => {},
         }
