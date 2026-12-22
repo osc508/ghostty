@@ -511,7 +511,7 @@ fn liveness(node: *const osc508.Node) Live {
 fn isTextField(node: *const osc508.Node) bool {
     const r = node.role;
     return eql(r, "textbox") or eql(r, "searchbox") or
-        (eql(r, "combobox") and node.value != null and !node.readonly);
+        (eql(r, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
 }
 
 fn isFocusable(node: *const osc508.Node) bool {
@@ -1087,14 +1087,17 @@ test "the focus is the current item, except from a text field" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const nodes = [_]osc508.Node{
-        .{ .id = 1, .role = "group", .children = &.{ 2, 3, 4, 5 } },
+        .{ .id = 1, .role = "group", .children = &.{ 2, 3, 4, 5, 6, 7 } },
         .{ .id = 2, .role = "listbox", .active = 4 },
         .{ .id = 3, .role = "searchbox", .active = 4 },
         .{ .id = 4, .role = "option" },
         .{ .id = 5, .role = "button", .hidden = true },
+        .{ .id = 6, .role = "combobox", .active = 4 },
+        // An empty value can be left out, so the caret also makes it a field.
+        .{ .id = 7, .role = "combobox", .sel = .{ .anchor = 0, .focus = 0 }, .active = 4 },
     };
     const tree: TestTree = try .init(arena.allocator(), &nodes);
-    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, null } }) |case| {
+    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, null }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
         const s = testSnapshot(&nodes, case[0].?, null);
         try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.shown));
     }
