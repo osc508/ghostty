@@ -1,0 +1,242 @@
+import AppKit
+@testable import Ghostty
+import Testing
+
+@MainActor
+struct SemanticTreeTests {
+    /// Stands in for a program and for the platform.
+    final class Program {
+        var tree: String?
+        var announcements: String?
+        var accepts = #"{"numeric":true,"text":true}"#
+        var performed: [(UInt32, String)] = []
+        var posted: [(AnyObject, NSAccessibility.Notification)] = []
+        var announced: [String] = []
+        var isFocused = true
+
+        func json() -> Data? {
+            tree.map {
+                Data(#"{"tree":\#($0),"accepts":\#(accepts),"grid":{"x":4,"y":2,"cell_width":10,"cell_height":20,"cursor_row":9}}"#.utf8)
+            }
+        }
+    }
+
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 800, height: 600), styleMask: [], backing: .buffered, defer: true)
+    let program = Program()
+    let presenter: SemanticTreePresenter
+
+    init() {
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        let program = program
+        presenter = SemanticTreePresenter(view: view, source: .init(
+            tree: { program.json() },
+            announcements: { program.announcements.map { Data($0.utf8) } },
+            setWanted: { _ in },
+            perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
+            isFocused: { program.isFocused }
+        ))
+        presenter.post = { element, notification, info in
+            if let text = info?[.announcement] as? String { program.announced.append(text) }
+            program.posted.append((element as AnyObject, notification))
+        }
+    }
+
+    /// Every field is sent, as `Tree.jsonStringify` does.
+    func node(_ id: Int, _ role: String, _ fields: [String: Any] = [:]) -> [String: Any] {
+        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed",
+                      "num", "min", "max", "step", "pos", "size", "level", "rows", "cols", "row", "col", "live",
+                      "active", "sel", "bounds", "lang"]
+        let off = ["busy", "disabled", "hidden", "required", "invalid", "protected", "multiline",
+                   "multiselectable", "readonly"]
+        var all: [String: Any] = ["id": id, "role": role]
+        absent.forEach { all[$0] = NSNull() }
+        off.forEach { all[$0] = false }
+        ["children", "actions", "custom_actions", "labelled_by", "described_by", "controls"].forEach { all[$0] = [Any]() }
+        return all.merging(fields) { $1 }
+    }
+
+    func show(
+        _ nodes: [[String: Any]],
+        focus: Int = 1,
+        presentation: String = "replace",
+        region: Int? = nil,
+        cursor: Int? = nil
+    ) throws {
+        let tree: [String: Any] = [
+            "name": "prog", "seq": 1, "root": 1, "focus": focus, "presentation": presentation,
+            "region": region.map { rows in ["rows": rows].merging(cursor.map { ["cursor": $0] } ?? [:]) { $1 } } ?? NSNull(),
+            "nodes": nodes,
+        ]
+        program.tree = String(decoding: try JSONSerialization.data(withJSONObject: tree), as: UTF8.self)
+        program.posted = []
+        program.announced = []
+        presenter.refresh()
+    }
+
+    func element(_ id: UInt32) throws -> SemanticTreeElement {
+        try #require(presenter.element(id))
+    }
+
+    func posted(_ notification: NSAccessibility.Notification, on element: AnyObject) -> Bool {
+        program.posted.contains { $0.0 === element && $0.1 == notification }
+    }
+
+    @Test func rootNamesTheProgram() throws {
+        try show([node(1, "group", ["label": "Files", "children": [2]]), node(2, "button", ["label": "Run"])])
+        #expect(presenter.root?.accessibilityLabel() == "prog, Files")
+        #expect(presenter.root?.accessibilityParent() as? NSView === view)
+        #expect(try element(2).accessibilityLabel() == "Run")
+        #expect(try element(2).accessibilityRole() == .button)
+        #expect(try element(2).accessibilityParent() as? SemanticTreeElement === presenter.root)
+        #expect(presenter.replacesText)
+        try show([node(1, "group")], presentation: "supplement")
+        #expect(presenter.root?.accessibilityLabel() == "prog")
+        #expect(!presenter.replacesText)
+    }
+
+    @Test func elementsLastAsLongAsTheirNodes() throws {
+        try show([node(1, "listbox", ["children": [2, 3]]), node(2, "option", ["label": "a", "selected": true]), node(3, "option", ["label": "b", "selected": false])], focus: 2)
+        let (list, a, b) = (try element(1), try element(2), try element(3))
+        #expect(presenter.focused === a)
+        #expect(posted(.layoutChanged, on: view))
+
+        try show([node(1, "listbox", ["children": [2, 3]]), node(2, "option", ["label": "a", "selected": false]), node(3, "option", ["label": "b", "selected": true])], focus: 3)
+        #expect(try element(2) === a && element(3) === b)
+        #expect(presenter.focused === b)
+        #expect(posted(.selectedRowsChanged, on: list))
+        #expect(!posted(.layoutChanged, on: view))
+        #expect(list.accessibilitySelectedRows() as? [SemanticTreeElement] == [b])
+
+        // The id is now a different control.
+        try show([node(1, "listbox", ["children": [2]]), node(2, "button", ["label": "a"])])
+        #expect(try element(2) !== a)
+        #expect(posted(.uiElementDestroyed, on: a) && posted(.uiElementDestroyed, on: b))
+        #expect(posted(.layoutChanged, on: view))
+
+        program.tree = nil
+        program.posted = []
+        presenter.refresh()
+        #expect(presenter.root == nil && presenter.focused == nil && !presenter.replacesText)
+        #expect(posted(.uiElementDestroyed, on: list))
+    }
+
+    @Test func focusIsFollowedOnlyInTheSurfaceInUse() throws {
+        let items = [node(1, "listbox", ["children": [2, 3]]), node(2, "option"), node(3, "option")]
+        try show(items, focus: 2)
+        #expect(posted(.focusedUIElementChanged, on: try element(2)))
+        try show(items, focus: 2)
+        #expect(program.posted.isEmpty)
+        try show(items, focus: 3)
+        #expect(posted(.focusedUIElementChanged, on: try element(3)))
+        #expect(try element(3).isAccessibilityFocused() && !element(2).isAccessibilityFocused())
+        program.isFocused = false
+        try show(items, focus: 2)
+        #expect(program.posted.isEmpty)
+        #expect(try !element(2).isAccessibilityFocused())
+    }
+
+    @Test func liveRegionsAreAnnouncedWhenTheyChange() throws {
+        let nodes = { (count: String, alert: [[String: Any]]) in
+            [self.node(1, "group", ["children": [2] + alert.map { $0["id"]! }]), self.node(2, "status", ["label": count])] + alert
+        }
+        try show(nodes("1 result", []))
+        #expect(program.announced == [])
+        try show(nodes("2 results", []))
+        #expect(program.announced == ["2 results"])
+        try show(nodes("2 results", [node(3, "alert", ["children": [4]]), node(4, "text", ["label": "Failed"])]))
+        #expect(program.announced == ["Failed"])
+        program.announcements = #"[{"text":"Saved","assertive":false}]"#
+        try show(nodes("2 results", []))
+        #expect(program.announced == ["Saved"])
+        program.isFocused = false
+        try show(nodes("3 results", []))
+        #expect(program.announced == [])
+    }
+
+    @Test func hiddenNodesAreLeftOut() throws {
+        try show([node(1, "group", ["children": [2, 3]]), node(2, "text", ["label": "a", "hidden": true]), node(3, "text", ["label": "b"])])
+        #expect(presenter.root?.accessibilityChildren() as? [SemanticTreeElement] == [try element(3)])
+    }
+
+    @Test func onlyAcceptedActionsAreOffered() throws {
+        let nodes = [node(1, "button", ["actions": ["click", "focus", "set_value"], "custom_actions": [["id": 7, "label": "Stage"]]])]
+        try show(nodes)
+        let button = try element(1)
+        #expect(button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformPress)))
+        #expect(!button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformIncrement)))
+        #expect(button.accessibilityPerformPress())
+        #expect(!button.accessibilityPerformIncrement())
+        let custom = try #require(button.accessibilityCustomActions()?.first)
+        #expect(custom.name == "Stage" && custom.handler?() == true)
+        // VoiceOver's cursor landing on a node isn't an action.
+        button.setAccessibilityFocused(true)
+        #expect(program.performed.map(\.0) == [1, 1])
+        #expect(program.performed[0].1 == #"{"do":"click"}"#)
+        #expect(program.performed[1].1.contains(#""id":7"#))
+
+        program.accepts = #"{"numeric":false,"text":false}"#
+        try show(nodes)
+        #expect(!button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformPress)))
+        #expect(!button.accessibilityPerformPress() && button.accessibilityCustomActions() == nil)
+    }
+
+    @Test func textOffsetsAreConverted() throws {
+        try show([node(1, "textbox", ["multiline": true, "value": "a👻b\ncd", "sel": ["anchor": 5, "focus": 2], "actions": ["set_selection"]])])
+        let field = try element(1)
+        #expect(field.accessibilityRole() == .textArea)
+        #expect(field.accessibilitySelectedTextRange() == NSRange(location: 3, length: 3))
+        #expect(field.accessibilitySelectedText() == "b\nc")
+        #expect(field.accessibilityLine(for: 4) == 0 && field.accessibilityLine(for: 5) == 1)
+        #expect(field.accessibilityRange(forLine: 1) == NSRange(location: 5, length: 2))
+        field.setAccessibilitySelectedTextRange(NSRange(location: 3, length: 2))
+        let json = try JSONSerialization.jsonObject(with: Data(program.performed[0].1.utf8)) as? [String: Any]
+        #expect(json?["data"] as? [String: Int] == ["anchor": 2, "focus": 4])
+    }
+
+    @Test func passwordsAreNotRead() throws {
+        try show([node(1, "textbox", ["protected": true, "value": "hunter2"])])
+        #expect(try element(1).accessibilitySubrole() == .secureTextField)
+        #expect(try element(1).accessibilityValue() as? String == "")
+    }
+
+    @Test func boundsBecomeFrames() throws {
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])])
+        let scale = view.convertToBacking(NSSize(width: 1, height: 1)).width
+        // 4 + 2 × 10 across and 2 + 1 × 20 down.
+        let expected = NSRect(x: 24 / scale, y: 600 - 42 / scale, width: 30 / scale, height: 20 / scale)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected))
+        // Three rows that end at row 9 start at row 7.
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])], region: 3)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected.offsetBy(dx: 0, dy: -140 / scale)))
+        // Three rows drawn down from the cursor's start at row 9.
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])], region: 3, cursor: 0)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected.offsetBy(dx: 0, dy: -180 / scale)))
+    }
+
+    @Test func activeDescendantsTakeTheFocusExceptFromTextFields() throws {
+        let items = [node(2, "option"), node(3, "option")]
+        try show([node(1, "listbox", ["children": [2, 3], "active": 3])] + items)
+        #expect(presenter.focused === (try element(3)))
+        try show([node(1, "searchbox", ["children": [2, 3], "active": 3])] + items)
+        #expect(presenter.focused === (try element(1)))
+    }
+
+    @Test func everyRoleInTheSpecIsMapped() {
+        let roles = """
+        region heading text separator toolbar document log status alert timer image note code terminal \
+        button link checkbox radio radiogroup switch textbox searchbox combobox slider spinbutton progressbar meter \
+        scrollbar list listbox option menu menubar menuitem menuitemcheckbox menuitemradio tablist tab tree treeitem \
+        table grid row cell gridcell columnheader rowheader dialog alertdialog tooltip
+        """
+        for role in roles.split(separator: " ") {
+            let data = try? JSONSerialization.data(withJSONObject: node(1, String(role)))
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let decoded = data.flatMap { try? decoder.decode(Ghostty.SemanticTree.Node.self, from: $0) }
+            let (mapped, subrole) = decoded?.platformRole ?? (.group, nil)
+            #expect(mapped != .group || subrole != nil, "\(role)")
+        }
+    }
+}

@@ -1,0 +1,552 @@
+import AppKit
+import GhosttyKit
+
+extension Ghostty {
+    /// The interface of the program in a surface, as it describes it with OSC
+    /// 508, and what's needed to present it.
+    ///
+    /// Sync with: `Surface.SemanticTreeSnapshot` in Surface.zig
+    struct SemanticTree: Decodable {
+        struct Program: Decodable {
+            let name: String
+            let root: UInt32
+            let focus: UInt32
+            let presentation: String
+            let region: Region?
+            let nodes: [Node]
+        }
+
+        /// The program only draws some rows of the screen, around the
+        /// cursor, and bounds are relative to them.
+        struct Region: Decodable {
+            let rows: Int
+            /// The row of the region the cursor is on. The last one if nil.
+            let cursor: Int?
+
+            /// How many rows above the cursor's the region starts.
+            var above: Int { cursor ?? max(rows - 1, 0) }
+        }
+
+        /// Which kinds of action the program can be sent.
+        struct Accepts: Decodable {
+            let numeric: Bool
+            let text: Bool
+        }
+
+        /// Where the cells are, in pixels from the top left of the surface.
+        struct Grid: Decodable {
+            let x: Double
+            let y: Double
+            let cellWidth: Double
+            let cellHeight: Double
+            let cursorRow: Int
+        }
+
+        struct CustomAction: Decodable {
+            let id: UInt16
+            let label: String
+        }
+
+        /// A range in code points. Either end may come first.
+        struct Selection: Decodable, Equatable {
+            let anchor: Int
+            let focus: Int
+        }
+
+        enum Checked: Decodable {
+            case off, on, mixed
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let value = try? container.decode(Bool.self) {
+                    self = value ? .on : .off
+                } else {
+                    self = .mixed
+                }
+            }
+        }
+
+        struct Node: Decodable {
+            let id: UInt32
+            let role: String
+            let label: String?
+            let value: String?
+            let description: String?
+            let placeholder: String?
+            let children: [UInt32]
+            let actions: [String]
+            let customActions: [CustomAction]
+            let selected: Bool?
+            let checked: Checked?
+            let expanded: Bool?
+            let pressed: Bool?
+            let disabled: Bool
+            let hidden: Bool
+            let required: Bool
+            let protected: Bool
+            let multiline: Bool
+            let readonly: Bool
+            let num: Double?
+            let min: Double?
+            let max: Double?
+            let pos: Int?
+            let size: Int?
+            let level: Int?
+            let rows: Int?
+            let cols: Int?
+            let row: Int?
+            let col: Int?
+            let live: String?
+            let active: UInt32?
+            let sel: Selection?
+            let bounds: [Int]?
+        }
+
+        let tree: Program
+        let accepts: Accepts
+        let grid: Grid
+
+        static func decode(_ data: Data) throws -> SemanticTree {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(SemanticTree.self, from: data)
+        }
+    }
+
+    /// Something a program asked to have announced.
+    struct SemanticAnnouncement: Decodable {
+        let text: String
+        let assertive: Bool
+    }
+}
+
+extension Ghostty.SemanticTree.Node {
+    enum Live {
+        case off, polite, assertive
+    }
+
+    var isTextField: Bool {
+        role == "textbox" || role == "searchbox" || (role == "combobox" && value != nil && !readonly)
+    }
+
+    var liveness: Live {
+        switch (live, role) {
+        case ("off", _): return .off
+        case ("assertive", _), (nil, "alert"): return .assertive
+        case ("polite", _), (nil, "status"): return .polite
+        default: return .off
+        }
+    }
+
+    /// The platform's role and subrole. Those without a constant are the ones
+    /// that WebKit and Chromium use, which VoiceOver knows.
+    var platformRole: (NSAccessibility.Role, NSAccessibility.Subrole?) {
+        switch role {
+        case "region": return (.group, .init(rawValue: "AXLandmarkRegion"))
+        case "heading": return (.init(rawValue: "AXHeading"), nil)
+        case "text": return (.staticText, nil)
+        case "separator": return (.splitter, nil)
+        case "toolbar": return (.toolbar, nil)
+        case "document": return (.group, .init(rawValue: "AXDocument"))
+        case "log": return (.group, .init(rawValue: "AXApplicationLog"))
+        case "status": return (.group, .init(rawValue: "AXApplicationStatus"))
+        case "alert": return (.group, .init(rawValue: "AXApplicationAlert"))
+        case "timer": return (.group, .init(rawValue: "AXApplicationTimer"))
+        case "note": return (.group, .init(rawValue: "AXDocumentNote"))
+        case "code": return (.group, .init(rawValue: "AXCodeStyleGroup"))
+        case "image": return (.image, nil)
+        case "terminal": return (.textArea, nil)
+        case "button": return pressed == nil ? (.button, nil) : (.checkBox, .toggle)
+        case "link": return (.link, nil)
+        case "checkbox": return (.checkBox, nil)
+        case "switch": return (.checkBox, .switch)
+        case "radio": return (.radioButton, nil)
+        case "radiogroup": return (.radioGroup, nil)
+        case "textbox", "searchbox":
+            if protected { return (.textField, .secureTextField) }
+            if role == "searchbox" { return (.textField, .searchField) }
+            return (multiline ? .textArea : .textField, nil)
+        case "combobox": return (isTextField ? .comboBox : .popUpButton, nil)
+        case "slider": return (.slider, nil)
+        case "spinbutton": return (.incrementor, nil)
+        case "progressbar": return (.progressIndicator, nil)
+        case "meter": return (.levelIndicator, nil)
+        case "scrollbar": return (.scrollBar, nil)
+        case "list", "listbox": return (.list, nil)
+        case "option": return (.staticText, nil)
+        case "menu": return (.menu, nil)
+        case "menubar": return (.menuBar, nil)
+        case "menuitem", "menuitemcheckbox", "menuitemradio": return (.menuItem, nil)
+        case "tablist": return (.tabGroup, nil)
+        case "tab": return (.radioButton, .tabButtonSubrole)
+        case "tree": return (.outline, nil)
+        case "treeitem": return (.row, .outlineRow)
+        case "table", "grid": return (.table, nil)
+        case "row": return (.row, .tableRow)
+        case "cell", "gridcell", "columnheader", "rowheader": return (.cell, nil)
+        case "dialog": return (.group, .init(rawValue: "AXApplicationDialog"))
+        case "alertdialog": return (.group, .init(rawValue: "AXApplicationAlertDialog"))
+        case "tooltip": return (.group, .init(rawValue: "AXUserInterfaceTooltip"))
+        default: return (.group, nil)
+        }
+    }
+
+    /// Whether the platform reads this from its value rather than its label.
+    private var readsValue: Bool {
+        role == "text" || role == "option" || liveness != .off
+    }
+
+    var platformLabel: String? {
+        value == nil && readsValue ? nil : label
+    }
+
+    /// The value as text, for roles that have one.
+    var platformText: String? {
+        protected ? nil : value ?? (readsValue ? label : nil)
+    }
+
+    var platformValue: Any? {
+        if let checked {
+            switch checked {
+            case .off: return NSNumber(value: 0)
+            case .on: return NSNumber(value: 1)
+            case .mixed: return NSNumber(value: 2)
+            }
+        }
+        if let pressed { return NSNumber(value: pressed ? 1 : 0) }
+        // Tabs are radio buttons on this platform, so being selected is
+        // their value.
+        if role == "tab" { return NSNumber(value: selected == true ? 1 : 0) }
+        if role == "heading", let level { return NSNumber(value: level) }
+        if let num { return NSNumber(value: num) }
+        return platformText ?? (isTextField ? "" : nil)
+    }
+
+    /// The description, with the position in lists that are only partly
+    /// there. The platform counts whole lists itself.
+    var help: String? {
+        var parts = [description].compactMap { $0 }
+        if let pos, let size { parts.append("\(pos) of \(size)") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+}
+
+/// Offsets in programs' text count code points, and the platform's count
+/// UTF-16 code units.
+enum SemanticText {
+    static func utf16Offset(_ scalars: Int, in text: String) -> Int {
+        text.unicodeScalars.prefix(max(scalars, 0)).reduce(0) { $0 + UTF16.width($1) }
+    }
+
+    static func scalarOffset(_ utf16: Int, in text: String) -> Int {
+        var left = utf16
+        var count = 0
+        for scalar in text.unicodeScalars {
+            left -= UTF16.width(scalar)
+            if left < 0 { break }
+            count += 1
+        }
+        return count
+    }
+
+    /// The lines of the text, each with the newline that ends it.
+    static func lines(_ text: String) -> [NSRange] {
+        let ns = text as NSString
+        var lines: [NSRange] = []
+        var start = 0
+        while true {
+            let newline = ns.range(of: "\n", range: NSRange(location: start, length: ns.length - start))
+            guard newline.location != NSNotFound else { break }
+            lines.append(NSRange(location: start, length: NSMaxRange(newline) - start))
+            start = NSMaxRange(newline)
+        }
+        lines.append(NSRange(location: start, length: ns.length - start))
+        return lines
+    }
+
+    static func line(at offset: Int, in text: String) -> Int {
+        let lines = lines(text)
+        return lines.firstIndex { offset < NSMaxRange($0) } ?? lines.count - 1
+    }
+}
+
+/// Presents a program's OSC 508 tree to assistive technology, in place of or
+/// beside the text of the surface it runs in.
+class SemanticTreePresenter {
+    /// Where trees come from and actions go to.
+    struct Source {
+        var tree: () -> Data?
+        var announcements: () -> Data?
+        var setWanted: (Bool) -> Void
+        var perform: (UInt32, Data) -> Bool
+        /// Whether what the user types goes to the surface.
+        var isFocused: () -> Bool
+    }
+
+    private(set) weak var view: NSView?
+    private let source: Source
+    private(set) var snapshot: Ghostty.SemanticTree?
+    private var elements: [UInt32: SemanticTreeElement] = [:]
+    private var refreshing = false
+    private var queried = false
+    private var voiceOverObserver: NSKeyValueObservation?
+
+    /// Where notifications go. Tests replace it.
+    var post: (Any, NSAccessibility.Notification, [NSAccessibility.NotificationUserInfoKey: Any]?) -> Void = {
+        NSAccessibility.post(element: $0, notification: $1, userInfo: $2)
+    }
+
+    init(view: NSView, source: Source) {
+        self.view = view
+        self.source = source
+    }
+
+    /// Ask for trees for as long as VoiceOver is on.
+    func start() {
+        voiceOverObserver = NSWorkspace.shared.observe(\.isVoiceOverEnabled, options: [.initial]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.updateWanted() }
+        }
+    }
+
+    /// Something other than VoiceOver may want trees too, and the only sign of
+    /// it is that it asks what's in the surface. Nothing says when it's done.
+    func noteQuery() {
+        guard !queried else { return }
+        queried = true
+        updateWanted()
+    }
+
+    private func updateWanted() {
+        source.setWanted(queried || NSWorkspace.shared.isVoiceOverEnabled)
+    }
+
+    // MARK: Contents
+
+    var root: SemanticTreeElement? {
+        snapshot.flatMap { elements[$0.tree.root] }
+    }
+
+    /// Whether the tree stands in for the surface's text.
+    var replacesText: Bool {
+        snapshot.map { $0.tree.presentation != "supplement" } ?? false
+    }
+
+    /// The node the user is at.
+    var focused: SemanticTreeElement? {
+        guard let snapshot, let element = elements[snapshot.tree.focus] else { return nil }
+        // A list that keeps the focus itself says which item is current. With
+        // a text field it's the field that the user is typing in.
+        if !element.node.isTextField, let active = element.node.active, let item = elements[active] {
+            return item
+        }
+        return element
+    }
+
+    func element(_ id: UInt32) -> SemanticTreeElement? {
+        elements[id]
+    }
+
+    func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
+        node.children.compactMap { elements[$0] }.filter { !$0.node.hidden }
+    }
+
+    var surfaceIsFocused: Bool { source.isFocused() }
+
+    /// The part of the screen a node covers.
+    func frame(of node: Ghostty.SemanticTree.Node) -> NSRect {
+        guard let view, let window = view.window else { return .zero }
+        let rect = localFrame(of: node)
+        return window.convertToScreen(view.convert(rect, to: nil))
+    }
+
+    private func localFrame(of node: Ghostty.SemanticTree.Node) -> NSRect {
+        guard let view, let snapshot else { return .zero }
+        if let bounds = node.bounds, bounds.count == 4 {
+            let grid = snapshot.grid
+            let top = snapshot.tree.region.map { grid.cursorRow - $0.above } ?? 0
+            let size = view.convertFromBacking(NSSize(
+                width: Double(bounds[2]) * grid.cellWidth,
+                height: Double(bounds[3]) * grid.cellHeight))
+            let origin = view.convertFromBacking(NSSize(
+                width: grid.x + Double(bounds[0]) * grid.cellWidth,
+                height: grid.y + Double(bounds[1] + top) * grid.cellHeight))
+            let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
+            return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
+                .intersection(view.bounds)
+        }
+        let frames = children(of: node).filter { $0.node.bounds != nil }.map { localFrame(of: $0.node) }
+        guard let first = frames.first else { return view.bounds }
+        return frames.dropFirst().reduce(first) { $0.union($1) }
+    }
+
+    /// The smallest node at a point on the screen.
+    func hitTest(_ point: NSPoint) -> SemanticTreeElement? {
+        guard var element = root else { return nil }
+        while let child = children(of: element.node).last(where: {
+            $0.node.bounds != nil && frame(of: $0.node).contains(point)
+        }) {
+            element = child
+        }
+        return element
+    }
+
+    // MARK: Actions
+
+    func accepts(_ name: String, _ node: Ghostty.SemanticTree.Node) -> Bool {
+        guard let accepts = snapshot?.accepts, !node.disabled else { return false }
+        let text = name == "set_value" || name == "set_selection"
+        return (text ? accepts.text : accepts.numeric) && node.actions.contains(name)
+    }
+
+    @discardableResult
+    func perform(_ name: String, _ data: [String: Any] = [:], on node: Ghostty.SemanticTree.Node) -> Bool {
+        var action: [String: Any] = ["do": name]
+        if !data.isEmpty { action["data"] = data }
+        guard let json = try? JSONSerialization.data(withJSONObject: action) else { return false }
+        return source.perform(node.id, json)
+    }
+
+    // MARK: Updates
+
+    /// The tree changed, or there's something to announce. Programs can update
+    /// far more often than anyone can listen, so this only looks at the latest
+    /// tree once per pass of the run loop.
+    func changed() {
+        guard !refreshing else { return }
+        refreshing = true
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshing = false
+            self?.refresh()
+        }
+    }
+
+    func refresh() {
+        let old = snapshot
+        let oldElements = elements
+        let oldFocus = focused
+        let oldNodes = elements.mapValues { $0.node }
+        let oldText = liveText()
+
+        do {
+            snapshot = try source.tree().map(Ghostty.SemanticTree.decode)
+        } catch {
+            // What's in the tree is never logged, and the error could quote it.
+            Ghostty.logger.warning("semantic tree couldn't be decoded")
+            snapshot = nil
+        }
+
+        elements = [:]
+        for node in snapshot?.tree.nodes ?? [] {
+            // Programs may give an id to a different control once the old one
+            // has gone, which is a new element as far as the platform knows.
+            if let element = oldElements[node.id], element.node.role == node.role {
+                element.node = node
+                elements[node.id] = element
+            } else {
+                elements[node.id] = SemanticTreeElement(presenter: self, node: node)
+            }
+        }
+        for element in elements.values {
+            for child in element.node.children {
+                elements[child]?.parentID = element.node.id
+            }
+        }
+
+        notify(old: old, oldElements: oldElements, oldNodes: oldNodes, oldFocus: oldFocus)
+        announceChanges(from: old == nil ? nil : oldText)
+        announceRequests()
+    }
+
+    private func notify(
+        old: Ghostty.SemanticTree?,
+        oldElements: [UInt32: SemanticTreeElement],
+        oldNodes: [UInt32: Ghostty.SemanticTree.Node],
+        oldFocus: SemanticTreeElement?
+    ) {
+        guard let view, old != nil || snapshot != nil else { return }
+
+        let nodes = elements.mapValues { $0.node }
+        var layoutChanged = old == nil || snapshot == nil
+        for (id, element) in oldElements where elements[id] !== element {
+            post(element, .uiElementDestroyed, nil)
+            layoutChanged = true
+        }
+        for (id, element) in elements {
+            guard let before = oldNodes[id], oldElements[id] === element else {
+                layoutChanged = true
+                continue
+            }
+            let now = element.node
+            if before.children != now.children { layoutChanged = true }
+            if before.platformLabel != now.platformLabel { post(element, .titleChanged, nil) }
+            if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
+            if before.sel != now.sel, now.isTextField { post(element, .selectedTextChanged, nil) }
+            if before.expanded != now.expanded, let expanded = now.expanded, now.role == "treeitem" || now.role == "row" {
+                post(element, expanded ? .rowExpanded : .rowCollapsed, nil)
+            }
+            if selection(of: before, in: oldNodes) != selection(of: now, in: nodes) {
+                post(element, element.hasRows ? .selectedRowsChanged : .selectedChildrenChanged, nil)
+            }
+        }
+        if layoutChanged { post(view, .layoutChanged, nil) }
+
+        let focus = focused
+        if focus !== oldFocus, surfaceIsFocused {
+            post(focus ?? view, .focusedUIElementChanged, nil)
+        }
+    }
+
+    private func isEqual(_ a: Any?, _ b: Any?) -> Bool {
+        (a as? NSObject) == (b as? NSObject)
+    }
+
+    private func selection(
+        of node: Ghostty.SemanticTree.Node,
+        in nodes: [UInt32: Ghostty.SemanticTree.Node]
+    ) -> [UInt32] {
+        node.children.filter { nodes[$0]?.selected == true }
+    }
+
+    // MARK: Announcements
+
+    /// What each live region says.
+    private func liveText() -> [UInt32: String] {
+        elements.compactMapValues { element in
+            guard element.node.liveness != .off, !element.node.hidden else { return nil }
+            return text(of: element.node)
+        }
+    }
+
+    private func text(of node: Ghostty.SemanticTree.Node) -> String {
+        let own = [node.label, node.protected ? nil : node.value].compactMap { $0 }
+        return (own + children(of: node).map { text(of: $0.node) })
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+    }
+
+    /// Announce live regions that say something new. What was already there
+    /// when the program appeared isn't news, unless it's an alert.
+    private func announceChanges(from old: [UInt32: String]?) {
+        for (id, text) in liveText().sorted(by: { $0.key < $1.key }) where !text.isEmpty {
+            let assertive = elements[id]?.node.liveness == .assertive
+            if let old { if old[id] == text { continue } } else if !assertive { continue }
+            announce(text, assertive: assertive)
+        }
+    }
+
+    private func announceRequests() {
+        guard let data = source.announcements(),
+              let announcements = try? JSONDecoder().decode([Ghostty.SemanticAnnouncement].self, from: data)
+        else { return }
+        for announcement in announcements {
+            announce(announcement.text, assertive: announcement.assertive)
+        }
+    }
+
+    /// Only the surface in use gets to speak.
+    private func announce(_ text: String, assertive: Bool) {
+        guard surfaceIsFocused, let window = view?.window else { return }
+        let priority: NSAccessibilityPriorityLevel = assertive ? .high : .medium
+        post(window, .announcementRequested, [.announcement: text, .priority: priority.rawValue])
+    }
+}

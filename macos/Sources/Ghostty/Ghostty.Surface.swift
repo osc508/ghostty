@@ -70,6 +70,38 @@ extension Ghostty {
             }
         }
 
+        /// Say whether anything wants the trees that programs describe their
+        /// interfaces with (OSC 508).
+        func setSemanticTreeWanted(_ wanted: Bool) {
+            ghostty_surface_set_semantic_tree_wanted(surface, wanted)
+        }
+
+        /// The program's tree as JSON, or nil if it has none.
+        func semanticTree() -> Data? {
+            data(ghostty_surface_semantic_tree(surface))
+        }
+
+        /// Take what the program wants announced as JSON, or nil if there's nothing.
+        func takeSemanticTreeAnnouncements() -> Data? {
+            data(ghostty_surface_semantic_tree_announcements(surface))
+        }
+
+        /// Ask the program to act on a node in its tree.
+        ///
+        /// - Parameter action: The action as JSON, such as `{"do":"click"}`.
+        /// - Returns: Whether it could be sent.
+        func performSemanticTreeAction(_ action: Data, on node: UInt32) -> Bool {
+            action.withUnsafeBytes { bytes in
+                guard let ptr = bytes.bindMemory(to: CChar.self).baseAddress else { return false }
+                return ghostty_surface_semantic_tree_action(surface, node, ptr, UInt(bytes.count))
+            }
+        }
+
+        private func data(_ string: ghostty_string_s) -> Data? {
+            defer { ghostty_string_free(string) }
+            return string.ptr.map { Data(bytes: $0, count: Int(string.len)) }
+        }
+
         /// Returns the modifiers that participate in text translation for key
         /// events on this surface. This honors configuration such as
         /// `macos-option-as-alt`, which may exclude option from translation.
