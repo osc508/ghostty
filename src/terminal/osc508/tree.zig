@@ -3,11 +3,13 @@
 //!
 //! A tree is text that a program wrote, so nothing here trusts it: every
 //! limit in §13 is enforced, and a message that breaks one is discarded
-//! whole, leaving the previous tree untouched.
+//! whole. A field that can't be used is ignored instead (§8.6).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const Value = std.json.Value;
+const Object = std.json.ObjectMap;
 
 pub const max_nodes = 10_000;
 pub const max_depth = 64;
@@ -21,23 +23,15 @@ pub const Checked = enum {
     true,
     mixed,
 
-    /// On the wire this is a boolean or the string "mixed".
-    pub fn jsonParse(
-        alloc: Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) !Checked {
-        return switch (try source.nextAlloc(alloc, options.allocate orelse .alloc_if_needed)) {
-            .true => .true,
-            .false => .false,
-            inline .string, .allocated_string => |s| if (std.mem.eql(u8, s, "mixed"))
-                .mixed
-            else
-                error.UnexpectedToken,
-            else => error.UnexpectedToken,
+    fn parse(value: Value) ?Checked {
+        return switch (value) {
+            .bool => |b| if (b) .true else .false,
+            .string => |s| if (std.mem.eql(u8, s, "mixed")) .mixed else null,
+            else => null,
         };
     }
 
+    /// On the wire this is a boolean or the string "mixed".
     pub fn jsonStringify(self: Checked, jw: anytype) !void {
         switch (self) {
             .false => try jw.write(false),
@@ -54,13 +48,90 @@ pub const CustomAction = struct {
     label: []const u8,
 };
 
+/// The actions a node can list (§9.1). Any other is from a later version of
+/// the protocol, and could never be sent.
+const Action = enum {
+    click,
+    focus,
+    expand,
+    collapse,
+    increment,
+    decrement,
+    scroll_into_view,
+    scroll_up,
+    scroll_down,
+    show_context_menu,
+    dismiss,
+    set_value,
+    set_selection,
+};
+
+/// A number without a fraction, however it's written: `2.0` is 2.
+fn integer(value: Value) ?i64 {
+    return switch (value) {
+        .integer => |n| n,
+        .float => |n| if (@trunc(n) == n and @abs(n) < 1 << 53) @trunc(n) else null,
+        else => null,
+    };
+}
+
+/// An integer from `min` to `max`, or null.
+fn ranged(comptime T: type, value: Value, min: T, max: T) ?T {
+    const n = std.math.cast(T, integer(value) orelse return null) orelse return null;
+    return if (n >= min and n <= max) n else null;
+}
+
+fn nodeId(value: Value) ?u32 {
+    return ranged(u32, value, 1, std.math.maxInt(u32));
+}
+
+fn number(value: Value) ?f64 {
+    const n: f64 = switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |n| n,
+        // Too large for the others, though it may still fit a double.
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        else => return null,
+    };
+    return if (std.math.isFinite(n)) n else null;
+}
+
+fn string(value: Value) ?[]const u8 {
+    return if (value == .string) value.string else null;
+}
+
+/// A list where whatever can't be used is ignored.
+fn list(value: Value) []const Value {
+    return if (value == .array) value.array.items else &.{};
+}
+
+/// A list the tree depends on, so it can't be ignored if it's wrong.
+fn requiredList(object: *const Object, name: []const u8) Error![]const Value {
+    const value = object.get(name) orelse return &.{};
+    return switch (value) {
+        .null => &.{},
+        .array => |array| array.items,
+        else => error.Malformed,
+    };
+}
+
 /// A caret or selection, in code points into the node's value (§7.8).
 pub const Selection = struct {
     anchor: u32,
     focus: u32,
+
+    fn parse(value: Value) ?Selection {
+        if (value != .object) return null;
+        const max = std.math.maxInt(u32);
+        return .{
+            .anchor = ranged(u32, value.object.get("anchor") orelse return null, 0, max) orelse return null,
+            .focus = ranged(u32, value.object.get("focus") orelse return null, 0, max) orelse return null,
+        };
+    }
 };
 
-/// A node as sent (§7.3). Field names match the wire format.
+/// A node (§7.3), without the fields that couldn't be used (§8.6). Field
+/// names match the wire format.
 pub const Node = struct {
     id: u32,
     role: []const u8,
@@ -105,6 +176,89 @@ pub const Node = struct {
     bounds: ?[4]i32 = null,
     lang: ?[]const u8 = null,
 
+    /// Read a node, leaving out what can't be used. Only a mistake in what
+    /// the tree's shape depends on, a broken limit or a control character
+    /// is an error. Text is checked later, by `sanitize`.
+    fn parse(arena: Allocator, value: Value) (Allocator.Error || Error)!Node {
+        if (value != .object) return error.Malformed;
+        const object = &value.object;
+        var node: Node = .{
+            .id = nodeId(object.get("id") orelse return error.InvalidNode) orelse return error.InvalidNode,
+            .role = string(object.get("role") orelse .null) orelse "generic",
+        };
+
+        const children = try requiredList(object, "children");
+        if (children.len > max_children) return error.LimitExceeded;
+        const child_ids = try arena.alloc(u32, children.len);
+        for (child_ids, children) |*id, child| id.* = nodeId(child) orelse return error.Malformed;
+        node.children = child_ids;
+
+        inline for (comptime std.meta.fieldNames(Node)) |name| {
+            if (comptime std.mem.eql(u8, name, "id") or
+                std.mem.eql(u8, name, "role") or
+                std.mem.eql(u8, name, "children")) continue;
+            if (object.get(name)) |v| @field(node, name) = switch (@TypeOf(@field(node, name))) {
+                ?[]const u8 => string(v),
+                []const u32 => ids: {
+                    var ids: std.ArrayList(u32) = .empty;
+                    for (list(v)) |item| if (nodeId(item)) |id| try ids.append(arena, id);
+                    break :ids ids.items;
+                },
+                []const []const u8 => try parseActions(arena, list(v)),
+                []const CustomAction => try parseCustomActions(arena, list(v)),
+                ?bool => if (v == .bool) v.bool else null,
+                bool => if (comptime std.mem.eql(u8, name, "protected"))
+                    // Any mistake counts as true, so it can't expose a
+                    // password.
+                    v != .null and !(v == .bool and !v.bool)
+                else
+                    v == .bool and v.bool,
+                ?Checked => Checked.parse(v),
+                ?Live => if (string(v)) |s| std.meta.stringToEnum(Live, s) else null,
+                ?f64 => number(v),
+                ?u32 => ranged(u32, v, if (comptime std.mem.eql(u8, name, "pos") or
+                    std.mem.eql(u8, name, "level") or
+                    std.mem.eql(u8, name, "active")) 1 else 0, std.math.maxInt(u32)),
+                ?Selection => Selection.parse(v),
+                ?[4]i32 => parseBounds(list(v)),
+                else => comptime unreachable,
+            };
+        }
+        return node;
+    }
+
+    fn parseActions(arena: Allocator, items: []const Value) (Allocator.Error || Error)![]const []const u8 {
+        var result: std.ArrayList([]const u8) = .empty;
+        for (items) |item| {
+            const name = string(item) orelse continue;
+            _ = try clean(arena, name, false);
+            if (std.meta.stringToEnum(Action, name) != null) try result.append(arena, name);
+        }
+        return result.items;
+    }
+
+    fn parseCustomActions(arena: Allocator, items: []const Value) (Allocator.Error || Error)![]const CustomAction {
+        if (items.len > max_custom_actions) return error.LimitExceeded;
+        var result: std.ArrayList(CustomAction) = .empty;
+        for (items) |item| {
+            if (item != .object) continue;
+            try result.append(arena, .{
+                .id = ranged(u16, item.object.get("id") orelse continue, 1, std.math.maxInt(u16)) orelse continue,
+                .label = string(item.object.get("label") orelse continue) orelse continue,
+            });
+        }
+        return result.items;
+    }
+
+    fn parseBounds(items: []const Value) ?[4]i32 {
+        if (items.len != 4) return null;
+        var result: [4]i32 = undefined;
+        for (&result, items, [_]i32{ -65535, -65535, 0, 0 }) |*cell, item, min| {
+            cell.* = ranged(i32, item, min, 65535) orelse return null;
+        }
+        return result;
+    }
+
     /// Whether the node lists a standard action.
     pub fn accepts(self: *const Node, action: []const u8) bool {
         for (self.actions) |a| if (std.mem.eql(u8, a, action)) return true;
@@ -116,19 +270,13 @@ pub const Node = struct {
         return false;
     }
 
-    /// Enforce the limits (§13) and make the text safe to present
+    /// Enforce the limits on text (§13) and make it safe to present
     /// (§12.1). Replacement text is allocated with `alloc`.
     fn sanitize(self: *Node, alloc: Allocator) (Allocator.Error || Error)!void {
-        if (self.id == 0) return error.InvalidNode;
-        if (self.children.len > max_children) return error.LimitExceeded;
-
-        if (self.custom_actions.len > max_custom_actions) return error.LimitExceeded;
+        self.role = try clean(alloc, self.role, false);
         if (self.custom_actions.len > 0) {
             const actions = try alloc.dupe(CustomAction, self.custom_actions);
-            for (actions) |*a| {
-                if (a.id == 0) return error.InvalidNode;
-                a.label = try cleanText(alloc, a.label);
-            }
+            for (actions) |*a| a.label = try cleanText(alloc, a.label);
             self.custom_actions = actions;
         }
 
@@ -157,7 +305,9 @@ pub const Node = struct {
 };
 
 pub const Error = error{
-    /// The payload isn't the JSON we expect.
+    /// The payload isn't a JSON object. As if it never came (§3.3).
+    Incomplete,
+    /// Something the tree depends on is missing or has the wrong type.
     Malformed,
     /// An incremental update that doesn't follow the last one applied.
     OutOfSequence,
@@ -226,13 +376,22 @@ pub const Region = struct {
     rows: u32,
     cursor: ?u32 = null,
 
+    fn parse(value: Value) ?Region {
+        if (value != .object) return null;
+        const rows = ranged(u32, value.object.get("rows") orelse return null, 1, 65535) orelse return null;
+        return .{
+            .rows = rows,
+            .cursor = ranged(u32, value.object.get("cursor") orelse .null, 0, rows - 1),
+        };
+    }
+
     /// How many rows above the cursor's the region starts.
     pub fn above(self: Region) u32 {
         return self.cursor orelse self.rows -| 1;
     }
 };
 
-/// An update as sent (§8.1).
+/// An update (§8.1), without the fields that couldn't be used (§8.6).
 pub const Update = struct {
     seq: u64,
     full: bool = false,
@@ -248,25 +407,52 @@ pub const Update = struct {
     pub const RegionChange = union(enum) {
         unchanged,
         set: ?Region,
-
-        pub fn jsonParse(
-            alloc: Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) !RegionChange {
-            return .{ .set = try std.json.innerParse(?Region, alloc, source, options) };
-        }
     };
 
     /// Everything in the result is allocated with `arena`, and may also
     /// point into `json`.
     pub fn parse(arena: Allocator, json: []const u8) (Allocator.Error || Error)!Update {
-        return std.json.parseFromSliceLeaky(Update, arena, json, .{
-            .ignore_unknown_fields = true,
+        const payload = std.json.parseFromSliceLeaky(Value, arena, json, .{
             .duplicate_field_behavior = .use_last,
-        }) catch |err| switch (err) {
+        }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => error.Malformed,
+            else => error.Incomplete,
+        };
+        if (payload != .object) return error.Incomplete;
+        const object = payload.object;
+
+        const nodes = try requiredList(&object, "nodes");
+        if (nodes.len > max_nodes) return error.LimitExceeded;
+        const parsed = try arena.alloc(Node, nodes.len);
+        for (parsed, nodes) |*node, value| node.* = try .parse(arena, value);
+
+        var removed: std.ArrayList(u32) = .empty;
+        for (try requiredList(&object, "removed")) |value| {
+            // An integer that can't be an id names no node.
+            const id = integer(value) orelse return error.Malformed;
+            if (std.math.cast(u32, id)) |v| try removed.append(arena, v);
+        }
+
+        return .{
+            .seq = ranged(u64, object.get("seq") orelse .null, 0, (1 << 53) - 1) orelse return error.Malformed,
+            .full = if (object.get("full")) |v| v == .bool and v.bool else false,
+            .root = if (object.get("root")) |v| switch (v) {
+                .null => null,
+                else => nodeId(v) orelse return error.Malformed,
+            } else null,
+            // One that can't be an id names no node, like 0.
+            .focus = if (integer(object.get("focus") orelse .null)) |id| std.math.cast(u32, id) orelse 0 else null,
+            .name = string(object.get("name") orelse .null),
+            .presentation = if (string(object.get("presentation") orelse .null)) |s|
+                std.meta.stringToEnum(Presentation, s)
+            else
+                null,
+            .region = if (object.get("region")) |v| switch (v) {
+                .null => .{ .set = null },
+                else => if (Region.parse(v)) |region| .{ .set = region } else .unchanged,
+            } else .unchanged,
+            .nodes = parsed,
+            .removed = removed.items,
         };
     }
 };
@@ -545,7 +731,9 @@ test "broken updates are rejected" {
         .{ "{\"seq\":3}", error.OutOfSequence },
         .{ "{\"seq\":9,\"full\":true,\"root\":1,\"focus\":1}", error.MissingField },
         .{ "{\"seq\":2,\"name\":\"a\\u0007\"}", error.ControlCharacter },
-        .{ "{\"seq\":", error.Malformed },
+        .{ "{\"seq\":2,\"nodes\":[{\"id\":3,\"role\":\"a\\u0007\"}]}", error.ControlCharacter },
+        .{ "{\"seq\":2,\"nodes\":5}", error.Malformed },
+        .{ "{\"seq\":", error.Incomplete },
     }) |case| try testing.expectError(case[1], testApply(&one, case[0]));
     try testing.expectEqual(4, one.nodes.count());
 }

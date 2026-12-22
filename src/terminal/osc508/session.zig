@@ -363,6 +363,8 @@ pub const Session = struct {
 
         const parsed: treepkg.Error!Update = Update.parse(arena.allocator(), json) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
+            // As if it never came: the tree stays, and so does the retry.
+            error.Incomplete => return log.warn("discarded an update that isn't JSON", .{}),
             else => |e| e,
         };
         const full = if (parsed) |v| v.full else |_| flagged;
@@ -407,17 +409,20 @@ pub const Session = struct {
     fn announce(self: *Session, json: []const u8, now: u64) Allocator.Error!void {
         var arena: ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const Wire = struct { text: []const u8, priority: treepkg.Live = .polite };
-        const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), json, .{
-            .ignore_unknown_fields = true,
+        const payload = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{
+            .duplicate_field_behavior = .use_last,
         }) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
-            else => return log.warn("rejected announcement", .{}),
+            else => return log.warn("discarded an announcement that isn't JSON", .{}),
         };
-        const text = treepkg.cleanText(arena.allocator(), wire.text) catch |err| switch (err) {
+        const sent: std.json.Value = if (payload == .object) payload.object.get("text") orelse .null else .null;
+        if (sent != .string) return log.warn("rejected an announcement without text", .{});
+        const text = treepkg.cleanText(arena.allocator(), sent.string) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => return log.warn("rejected announcement err={}", .{err}),
         };
+        const priority: std.json.Value = payload.object.get("priority") orelse .null;
+        const assertive = priority == .string and std.mem.eql(u8, priority.string, "assertive");
 
         if (now - self.announce_start >= std.time.ms_per_s) {
             self.announce_start = now;
@@ -426,7 +431,7 @@ pub const Session = struct {
         try self.announcements.ensureUnusedCapacity(self.gpa, 1);
         const announcement: Announcement = .{
             .text = try self.gpa.dupe(u8, text),
-            .assertive = wire.priority == .assertive,
+            .assertive = assertive,
         };
         if (self.announce_count < announcements_per_second) {
             self.announce_count += 1;
