@@ -41,6 +41,10 @@ focused: ?*SemanticNode = null,
 /// has the focus.
 focus_id: ?u32 = null,
 
+/// The item a focused text field said was current, and a hash of what
+/// was said about it, so it's read again only when it changes.
+active_said: ?struct { id: u32, hash: u64 } = null,
+
 /// What each live region said last time.
 live: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
 
@@ -70,6 +74,7 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
     self.root = null;
     self.focused = null;
     self.focus_id = null;
+    self.active_said = null;
     self.replaces_text = false;
 }
 
@@ -204,7 +209,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     });
     if (shown.count() == 0) {
         self.dropAll(alloc);
-        return announceRequests(core, tmp, surface);
+        return self.announceRequests(core, tmp, surface);
     }
     const s = snap.?;
     self.replaces_text = s.tree.presentation == .replace;
@@ -287,8 +292,9 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
 
     self.focus_id = focusTarget(s, &by_id, &shown);
     self.updateFocus(surface);
+    try self.announceActive(tmp, surface, s, &by_id, &shown);
     try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
-    try announceRequests(core, tmp, surface);
+    try self.announceRequests(core, tmp, surface);
 }
 
 /// The node the user is at: the focus, or the item a list that keeps the
@@ -352,12 +358,51 @@ fn announceLive(
         try next.ensureUnusedCapacity(alloc, 1);
         next.putAssumeCapacity(node.id, try alloc.dupe(u8, text));
         if (isNews(self.live.get(node.id), text, first, live)) {
-            announce(alloc, surface, text, live == .assertive);
+            self.announce(alloc, surface, text, live == .assertive);
         }
     }
     self.clearLive(alloc);
     self.live.deinit(alloc);
     self.live = next;
+}
+
+/// Reads the item that a focused text field says is current, since the
+/// focus stays on the field. GTK can't tell AT-SPI about an active
+/// descendant, so without this Orca says nothing as the user moves
+/// through a list they're filtering.
+fn announceActive(
+    self: *Presenter,
+    tmp: Allocator,
+    surface: *Surface,
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) Allocator.Error!void {
+    const item = activeItem(s, by_id, shown) orelse {
+        self.active_said = null;
+        return;
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    try textOf(tmp, &buf, item, by_id, shown);
+    const hash = std.hash.Wyhash.hash(0, buf.items);
+    if (self.active_said) |said| {
+        if (said.id == item.id and said.hash == hash) return;
+    }
+    self.active_said = .{ .id = item.id, .hash = hash };
+    if (buf.items.len > 0) self.announce(tmp, surface, buf.items, false);
+}
+
+/// The item `active` names on a focused text field, if it's shown.
+fn activeItem(
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) ?*const osc508.Node {
+    const field = by_id.get(s.tree.focus) orelse return null;
+    if (!shown.contains(field.id) or !isTextField(field)) return null;
+    const id = field.active orelse return null;
+    if (!shown.contains(id)) return null;
+    return by_id.get(id);
 }
 
 /// Whether a live region that said `old`, or wasn't there, should be read
@@ -388,18 +433,22 @@ fn textOf(
     }
 }
 
-fn announceRequests(core: *CoreSurface, tmp: Allocator, surface: *Surface) Allocator.Error!void {
+fn announceRequests(self: *Presenter, core: *CoreSurface, tmp: Allocator, surface: *Surface) Allocator.Error!void {
     for (try core.takeSemanticTreeAnnouncements(tmp)) |a| {
-        announce(tmp, surface, a.text, a.assertive);
+        self.announce(tmp, surface, a.text, a.assertive);
     }
 }
 
-/// Only the surface in use gets to speak.
-fn announce(alloc: Allocator, surface: *Surface, text: []const u8, assertive: bool) void {
+/// Only the surface in use gets to speak. It speaks through the node
+/// with the focus when there is one: Orca handles an announcement with
+/// the script of the object it comes from, and drops it unless that's
+/// the script of the focus, which for a text field isn't the terminal's.
+fn announce(self: *const Presenter, alloc: Allocator, surface: *Surface, text: []const u8, assertive: bool) void {
     if (!surface.isFocused()) return;
     const z = alloc.dupeSentinel(u8, text, 0) catch return;
     defer alloc.free(z);
-    surface.as(gtk.Accessible).announce(z, if (assertive) .high else .medium);
+    const from: *gtk.Accessible = if (self.focused) |node| node.as(gtk.Accessible) else surface.as(gtk.Accessible);
+    from.announce(z, if (assertive) .high else .medium);
 }
 
 //---------------------------------------------------------------
