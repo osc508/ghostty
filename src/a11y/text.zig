@@ -32,6 +32,14 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 
+    /// Empty it, but keep its memory.
+    pub fn clear(self: *Snapshot) void {
+        self.text.clearRetainingCapacity();
+        self.widths.clearRetainingCapacity();
+        self.pin_map.clearRetainingCapacity();
+        self.caret = 0;
+    }
+
     pub fn cellWidths(self: *const Snapshot) offsets.CellWidths {
         return .{ .per_cp = self.widths.items };
     }
@@ -50,10 +58,7 @@ pub fn build(
     snap: *Snapshot,
     screen: *const terminal.Screen,
 ) Allocator.Error!void {
-    snap.text.clearRetainingCapacity();
-    snap.widths.clearRetainingCapacity();
-    snap.pin_map.clearRetainingCapacity();
-    snap.caret = 0;
+    snap.clear();
 
     const pages = &screen.pages;
     const viewport_rows: usize = pages.rows;

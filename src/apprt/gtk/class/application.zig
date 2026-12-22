@@ -786,7 +786,8 @@ pub const Application = extern struct {
 
             // GTK has no accessibility consumer for this yet.
             .selection_changed => {},
-            .semantic_tree_changed => {},
+
+            .semantic_tree_changed => Action.semanticTreeChanged(target),
 
             .scrollbar => Action.scrollbar(target, value),
 
@@ -2961,6 +2962,13 @@ const Action = struct {
         switch (target) {
             .app => {},
             .surface => |v| v.rt_surface.surface.setScrollbar(value),
+        }
+    }
+
+    pub fn semanticTreeChanged(target: apprt.Target) void {
+        switch (target) {
+            .app => {},
+            .surface => |v| v.rt_surface.surface.semanticTreeChanged(),
         }
     }
 
