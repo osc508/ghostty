@@ -290,7 +290,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     // GTK that they were added.
     for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
 
-    self.focus_id = focusTarget(s, &by_id, &shown);
+    self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
     self.updateFocus(surface);
     try self.announceActive(tmp, surface, s, &by_id, &shown);
     try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
@@ -298,14 +298,20 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
 }
 
 /// The node the user is at: the focus, or the item a list that keeps the
-/// focus itself says is current. With a text field it's the field.
+/// focus itself says is current. With a text field it's the field. If the
+/// focus is hidden, it's the nearest node around it that isn't.
 fn focusTarget(
     s: *const Snapshot,
     by_id: *const Nodes,
+    parent_of: *const std.AutoHashMapUnmanaged(u32, u32),
     shown: *const Ids,
 ) ?u32 {
     const node = by_id.get(s.tree.focus) orelse return null;
-    if (!shown.contains(node.id)) return null;
+    if (!shown.contains(node.id)) {
+        var id = node.id;
+        while (!shown.contains(id)) id = parent_of.get(id) orelse return null;
+        return id;
+    }
     if (!isTextField(node)) if (node.active) |active| {
         if (shown.contains(active)) return active;
     };
@@ -1059,12 +1065,14 @@ const testing = std.testing;
 /// What `refresh` makes of a tree before it touches GTK.
 const TestTree = struct {
     by_id: Nodes = .empty,
+    parent_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     shown: Ids = .empty,
 
     fn init(alloc: Allocator, nodes: []const osc508.Node) !TestTree {
         var self: TestTree = .{};
         for (nodes) |*node| {
             try self.by_id.put(alloc, node.id, node);
+            for (node.children) |child| try self.parent_of.put(alloc, child, node.id);
             if (!node.hidden) try self.shown.put(alloc, node.id, {});
         }
         return self;
@@ -1141,14 +1149,16 @@ test "the focus is the current item, except from a text field" {
         .{ .id = 3, .role = "searchbox", .active = 4 },
         .{ .id = 4, .role = "option" },
         .{ .id = 5, .role = "button", .hidden = true },
+        .{ .id = 8, .role = "group", .children = &.{9} },
+        .{ .id = 9, .role = "button", .hidden = true },
         .{ .id = 6, .role = "combobox", .active = 4 },
         // An empty value can be left out, so the caret also makes it a field.
         .{ .id = 7, .role = "combobox", .sel = .{ .anchor = 0, .focus = 0 }, .active = 4 },
     };
     const tree: TestTree = try .init(arena.allocator(), &nodes);
-    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, null }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
+    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, 1 }, .{ 9, 8 }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
         const s = testSnapshot(&nodes, case[0].?, null);
-        try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.shown));
+        try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.parent_of, &tree.shown));
     }
 }
 
