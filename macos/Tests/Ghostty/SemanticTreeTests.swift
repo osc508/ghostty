@@ -160,6 +160,30 @@ struct SemanticTreeTests {
         #expect(presenter.root?.accessibilityChildren() as? [SemanticTreeElement] == [try element(3)])
     }
 
+    @Test func nothingInAHiddenNodeIsPresented() throws {
+        let nodes = { (hidden: Bool, count: String) in
+            [self.node(1, "group", ["children": [2, 5]]), self.node(2, "group", ["children": [3, 4], "hidden": hidden]),
+             self.node(3, "button"), self.node(4, "status", ["label": count]), self.node(5, "listbox", ["active": 3])]
+        }
+        // An active item that's hidden is ignored.
+        try show(nodes(true, "1 result"), focus: 5)
+        #expect(presenter.focused === (try element(5)))
+        // A live region is quiet.
+        try show(nodes(true, "2 results"), focus: 5)
+        #expect(program.announced == [])
+        // The focus goes to what's around it.
+        try show(nodes(true, "2 results"), focus: 3)
+        #expect(presenter.focused === (try element(1)))
+        #expect(posted(.focusedUIElementChanged, on: try element(1)))
+        // Until it's shown.
+        try show(nodes(false, "2 results"), focus: 3)
+        #expect(presenter.focused === (try element(3)))
+        #expect(posted(.focusedUIElementChanged, on: try element(3)) && posted(.layoutChanged, on: view))
+        #expect(program.announced == ["2 results"])
+        try show(nodes(false, "2 results"), focus: 5)
+        #expect(presenter.focused === (try element(3)))
+    }
+
     @Test func onlyAcceptedActionsAreOffered() throws {
         let nodes = [node(1, "button", ["actions": ["click", "focus", "set_value"], "custom_actions": [["id": 7, "label": "Stage"]]])]
         try show(nodes)

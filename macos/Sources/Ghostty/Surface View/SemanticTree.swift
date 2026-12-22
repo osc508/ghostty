@@ -288,6 +288,8 @@ class SemanticTreePresenter {
     private let source: Source
     private(set) var snapshot: Ghostty.SemanticTree?
     private var elements: [UInt32: SemanticTreeElement] = [:]
+    /// The nodes that aren't hidden, and aren't inside one that is.
+    private var shown: Set<UInt32> = []
     private var refreshing = false
     private var queried = false
     private var voiceOverObserver: NSKeyValueObservation?
@@ -334,10 +336,20 @@ class SemanticTreePresenter {
 
     /// The node the user is at.
     var focused: SemanticTreeElement? {
-        guard let snapshot, let element = elements[snapshot.tree.focus] else { return nil }
+        guard let snapshot, var element = elements[snapshot.tree.focus] else { return nil }
+        guard shown.contains(element.node.id) else {
+            // A hidden node can't have the focus, so it goes to the nearest
+            // one around it that's shown.
+            while !shown.contains(element.node.id) {
+                guard element.node.id != snapshot.tree.root, let parent = element.parentID.flatMap({ elements[$0] })
+                else { return nil }
+                element = parent
+            }
+            return element
+        }
         // A list that keeps the focus itself says which item is current. With
         // a text field it's the field that the user is typing in.
-        if !element.node.isTextField, let active = element.node.active, let item = elements[active] {
+        if !element.node.isTextField, let active = element.node.active, shown.contains(active), let item = elements[active] {
             return item
         }
         return element
@@ -350,8 +362,8 @@ class SemanticTreePresenter {
     /// The item that's current while the user types in a text field, such as
     /// the selected result of a search.
     func activeItem(of node: Ghostty.SemanticTree.Node) -> SemanticTreeElement? {
-        guard node.isTextField, let item = node.active.flatMap({ elements[$0] }), !item.node.hidden else { return nil }
-        return item
+        guard node.isTextField, let active = node.active, shown.contains(active) else { return nil }
+        return elements[active]
     }
 
     func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
@@ -431,6 +443,7 @@ class SemanticTreePresenter {
     func refresh() {
         let old = snapshot
         let oldElements = elements
+        let oldShown = shown
         let oldFocus = focused
         let oldItem = oldFocus.flatMap { activeItem(of: $0.node) }
         let oldNodes = elements.mapValues { $0.node }
@@ -460,8 +473,18 @@ class SemanticTreePresenter {
                 elements[child]?.parentID = element.node.id
             }
         }
+        shown = []
+        var visit = snapshot.map { [$0.tree.root] } ?? []
+        while let id = visit.popLast() {
+            guard let node = elements[id]?.node, !node.hidden else { continue }
+            shown.insert(id)
+            visit += node.children
+        }
 
-        notify(old: old, oldElements: oldElements, oldNodes: oldNodes, oldFocus: oldFocus, oldItem: oldItem)
+        notify(
+            old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
+            oldFocus: oldFocus, oldItem: oldItem
+        )
         announceChanges(from: old == nil ? nil : oldText)
         announceRequests()
     }
@@ -470,13 +493,14 @@ class SemanticTreePresenter {
         old: Ghostty.SemanticTree?,
         oldElements: [UInt32: SemanticTreeElement],
         oldNodes: [UInt32: Ghostty.SemanticTree.Node],
+        oldShown: Set<UInt32>,
         oldFocus: SemanticTreeElement?,
         oldItem: SemanticTreeElement?
     ) {
         guard let view, old != nil || snapshot != nil else { return }
 
         let nodes = elements.mapValues { $0.node }
-        var layoutChanged = old == nil || snapshot == nil
+        var layoutChanged = old == nil || snapshot == nil || shown != oldShown
         for (id, element) in oldElements where elements[id] !== element {
             post(element, .uiElementDestroyed, nil)
             layoutChanged = true
@@ -527,7 +551,7 @@ class SemanticTreePresenter {
     /// What each live region says.
     private func liveText() -> [UInt32: String] {
         elements.compactMapValues { element in
-            guard element.node.liveness != .off, !element.node.hidden else { return nil }
+            guard element.node.liveness != .off, shown.contains(element.node.id) else { return nil }
             return text(of: element.node)
         }
     }
