@@ -47,8 +47,8 @@ pub const Sequence = struct {
                 if (eq != 1) continue;
                 switch (pair[0]) {
                     't' => kind = std.meta.stringToEnum(Kind, value),
-                    'i' => result.id = std.fmt.parseInt(u31, value, 10) catch null,
-                    'n' => result.index = std.fmt.parseInt(u32, value, 10) catch null,
+                    'i' => result.id = digits(u31, value),
+                    'n' => result.index = digits(u32, value),
                     'm' => result.more = std.mem.eql(u8, value, "1"),
                     'f' => result.full = std.mem.eql(u8, value, "1"),
                     else => {},
@@ -57,6 +57,12 @@ pub const Sequence = struct {
             result.kind = kind orelse return null;
             if (result.kind != .update) result.full = false;
             return result;
+        }
+
+        /// `parseInt` would also take a sign and underscores.
+        fn digits(comptime T: type, text: []const u8) ?T {
+            for (text) |c| if (!std.ascii.isDigit(c)) return null;
+            return std.fmt.parseInt(T, text, 10) catch null;
         }
     };
 };
