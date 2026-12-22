@@ -37,6 +37,7 @@ struct SemanticTreeTests {
             perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
             isFocused: { program.isFocused }
         ))
+        presenter.later = { $0() }
         presenter.post = { element, notification, info in
             if let text = info?[.announcement] as? String { program.announced.append(text) }
             program.posted.append((element as AnyObject, notification))
@@ -152,6 +153,56 @@ struct SemanticTreeTests {
         #expect(program.announced == ["Saved"])
         program.isFocused = false
         try show(nodes("3 results", []))
+        #expect(program.announced == [])
+    }
+
+    @Test func dialogsAreIntroducedOnceWhenTheFocusMovesIn() throws {
+        let nodes = { (role: String, fields: [String: Any]) in
+            [self.node(1, "group", ["children": [2, 3]]), self.node(2, "button", ["label": "Delete"]),
+             self.node(3, role, ["children": [4, 5, 6]].merging(fields) { $1 }), self.node(4, "text", ["label": "Three files"]),
+             self.node(5, "button", ["label": "Cancel"]), self.node(6, "dialog", ["label": "More", "children": [7]]), self.node(7, "button", ["label": "Help"])]
+        }
+        let named: [String: Any] = ["label": "Really", "description": "No way back"]
+        try show(nodes("alertdialog", named), focus: 2)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == ["Really, No way back, dialog"])
+        // Not while the focus is in it, also when it comes back from an inner one.
+        try show(nodes("alertdialog", named), focus: 4)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 7)
+        #expect(program.announced == ["More, dialog"])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == [])
+        // Again once it has been left.
+        try show(nodes("alertdialog", named), focus: 2)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == ["Really, No way back, dialog"])
+        // Only an alert's description, and other nodes can give the texts.
+        try show(nodes("dialog", named), focus: 2)
+        try show(nodes("dialog", named), focus: 5)
+        #expect(program.announced == ["Really, dialog"])
+        try show(nodes("alertdialog", ["labelled_by": [2], "described_by": [4]]), focus: 2)
+        try show(nodes("alertdialog", ["labelled_by": [2], "described_by": [4]]), focus: 5)
+        #expect(program.announced == ["Delete, Three files, dialog"])
+        // The platform reads the dialog when it has the focus itself.
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 3)
+        #expect(program.announced == [])
+        program.isFocused = false
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == [])
+        // Not if the focus has already left by the time it would be said.
+        program.isFocused = true
+        var waiting: [() -> Void] = []
+        presenter.later = { waiting.append($0) }
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(waiting.count == 1 && program.announced == [])
+        try show(nodes("alertdialog", named), focus: 2)
+        waiting.forEach { $0() }
         #expect(program.announced == [])
     }
 

@@ -97,6 +97,8 @@ extension Ghostty {
             let row: Int?
             let col: Int?
             let live: String?
+            let labelledBy: [UInt32]
+            let describedBy: [UInt32]
             let controls: [UInt32]
             let active: UInt32?
             let sel: Selection?
@@ -128,6 +130,10 @@ extension Ghostty.SemanticTree.Node {
 
     var isTextField: Bool {
         role == "textbox" || role == "searchbox" || (role == "combobox" && (value != nil || sel != nil) && !readonly)
+    }
+
+    var isDialog: Bool {
+        role == "dialog" || role == "alertdialog"
     }
 
     var liveness: Live {
@@ -299,6 +305,12 @@ class SemanticTreePresenter {
         NSAccessibility.post(element: $0, notification: $1, userInfo: $2)
     }
 
+    /// Runs something once VoiceOver has noticed that the focus moved. At 300 ms
+    /// it sometimes says nothing. Tests replace it.
+    var later: (@escaping () -> Void) -> Void = {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: $0)
+    }
+
     init(view: NSView, source: Source) {
         self.view = view
         self.source = source
@@ -368,6 +380,29 @@ class SemanticTreePresenter {
 
     func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
         node.children.compactMap { elements[$0] }.filter { !$0.node.hidden }
+    }
+
+    /// The dialogs that an element is in, innermost first.
+    private func dialogs(around element: SemanticTreeElement?) -> [SemanticTreeElement] {
+        var found: [SemanticTreeElement] = []
+        var next = element
+        while let element = next {
+            if element.node.isDialog { found.append(element) }
+            next = element.node.id == snapshot?.tree.root ? nil : element.parentID.flatMap { elements[$0] }
+        }
+        return found
+    }
+
+    /// What to say about a dialog when the focus moves into it. Browsers have
+    /// VoiceOver say the same, in the same order.
+    private func introduction(of dialog: Ghostty.SemanticTree.Node) -> String {
+        func texts(_ ids: [UInt32]) -> String {
+            ids.compactMap { elements[$0]?.node }.map { text(of: $0) }.filter { !$0.isEmpty }.joined(separator: ", ")
+        }
+        var parts = [dialog.label ?? texts(dialog.labelledBy)]
+        if dialog.role == "alertdialog" { parts.append(dialog.description ?? texts(dialog.describedBy)) }
+        parts.append(NSAccessibility.Role.window.description(with: .dialog) ?? "dialog")
+        return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     var surfaceIsFocused: Bool { source.isFocused() }
@@ -445,6 +480,7 @@ class SemanticTreePresenter {
         let oldElements = elements
         let oldShown = shown
         let oldFocus = focused
+        let oldDialogs = dialogs(around: oldFocus)
         let oldItem = oldFocus.flatMap { activeItem(of: $0.node) }
         let oldNodes = elements.mapValues { $0.node }
         let oldText = liveText()
@@ -485,6 +521,7 @@ class SemanticTreePresenter {
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
         )
+        introduceDialog(oldDialogs: oldDialogs)
         announceChanges(from: old == nil ? nil : oldText)
         announceRequests()
     }
@@ -547,6 +584,20 @@ class SemanticTreePresenter {
     }
 
     // MARK: Announcements
+
+    /// Nothing says by itself that the focus is now in a dialog, only that it's
+    /// on one of its buttons. If the dialog has the focus itself, that says it.
+    private func introduceDialog(oldDialogs: [SemanticTreeElement]) {
+        guard let focus = focused, !focus.node.isDialog, let dialog = dialogs(around: focus).first,
+              !oldDialogs.contains(where: { $0 === dialog })
+        else { return }
+        // VoiceOver cuts off an announcement when it starts on the element that
+        // has the focus. One that comes once it has started waits its turn.
+        later { [weak self, weak dialog] in
+            guard let self, let dialog, dialogs(around: focused).first === dialog else { return }
+            announce(introduction(of: dialog.node), assertive: false)
+        }
+    }
 
     /// What each live region says.
     private func liveText() -> [UInt32: String] {
