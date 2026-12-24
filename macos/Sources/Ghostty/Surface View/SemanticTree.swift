@@ -132,6 +132,12 @@ extension Ghostty.SemanticTree.Node {
         role == "textbox" || role == "searchbox" || (role == "combobox" && (value != nil || sel != nil) && !readonly)
     }
 
+    /// Whether there's text with a caret to follow. Programs that show a text to
+    /// read or edit, rather than a field, say where the caret is in it.
+    var hasCaret: Bool {
+        isTextField || (sel != nil && ["document", "code", "log"].contains(role))
+    }
+
     var isDialog: Bool {
         role == "dialog" || role == "alertdialog"
     }
@@ -148,6 +154,8 @@ extension Ghostty.SemanticTree.Node {
     /// The platform's role and subrole. Those without a constant are the ones
     /// that WebKit and Chromium use, which VoiceOver knows.
     var platformRole: (NSAccessibility.Role, NSAccessibility.Subrole?) {
+        // Groups have no caret on this platform.
+        if hasCaret, !isTextField { return (.textArea, nil) }
         switch role {
         case "region": return (.group, .init(rawValue: "AXLandmarkRegion"))
         case "heading": return (.init(rawValue: "AXHeading"), nil)
@@ -627,7 +635,7 @@ class SemanticTreePresenter {
             if before.children != now.children { layoutChanged = true }
             if before.platformLabel != now.platformLabel { post(element, .titleChanged, nil) }
             if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
-            if before.sel != now.sel, now.isTextField { post(element, .selectedTextChanged, nil) }
+            if before.sel != now.sel, now.hasCaret { post(element, .selectedTextChanged, nil) }
             if before.expanded != now.expanded, let expanded = now.expanded, now.role == "treeitem" || now.role == "row" {
                 post(element, expanded ? .rowExpanded : .rowCollapsed, nil)
             }

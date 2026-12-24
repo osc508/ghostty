@@ -185,7 +185,7 @@ class SemanticTreeElement: NSAccessibilityElement {
     }
 
     override func accessibilitySelectedText() -> String? {
-        guard node.isTextField else { return nil }
+        guard node.hasCaret else { return nil }
         return accessibilityString(for: accessibilitySelectedTextRange())
     }
 
@@ -281,7 +281,7 @@ class SemanticTreeElement: NSAccessibilityElement {
              #selector(accessibilityVisibleCharacterRange), #selector(accessibilityString(for:)),
              #selector(accessibilityAttributedString(for:)), #selector(accessibilityLine(for:)),
              #selector(accessibilityRange(forLine:)), #selector(accessibilityFrame(for:)):
-            return node.isTextField && !node.protected
+            return node.hasCaret && !node.protected
         default: return super.isAccessibilitySelectorAllowed(selector)
         }
     }
