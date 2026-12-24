@@ -246,6 +246,17 @@ class SemanticTreeElement: NSAccessibilityElement {
         return actions.isEmpty ? nil : actions
     }
 
+    /// The old way to ask, which is the one that assistive technology's
+    /// questions go through. It says yes to everything otherwise, and VoiceOver
+    /// then calls a text that can only be read "edit text".
+    override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+        switch attribute {
+        case .value: return accepts("set_value")
+        case .selectedTextRange: return accepts("set_selection")
+        default: return super.accessibilityIsAttributeSettable(attribute)
+        }
+    }
+
     /// Only offer what the program would act on.
     override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
         switch selector {
