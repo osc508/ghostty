@@ -269,7 +269,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
             frame.h,
         };
         p.focusable = isFocusable(node);
-        obj.update(node);
+        obj.update(node, try platformLabel(tmp, node, &by_id), try platformDescription(tmp, node, &by_id));
     }
 
     // The root comes ahead of the surface's own widget children.
@@ -630,10 +630,32 @@ fn readsValue(node: *const osc508.Node) bool {
     return eql(node.role, "text") or eql(node.role, "option") or liveness(node) != .off;
 }
 
-/// The name assistive technologies read.
-fn platformLabel(node: *const osc508.Node) ?[]const u8 {
-    if (readsValue(node)) return node.label orelse if (node.protected) null else node.value;
-    return node.label;
+/// The name assistive technologies read: the label, or else that of the
+/// nodes it's labelled by.
+fn platformLabel(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    if (node.label) |label| return label;
+    if (try namesOf(alloc, node.labelled_by, by_id)) |names| return names;
+    if (readsValue(node) and !node.protected) return node.value;
+    return null;
+}
+
+fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    return node.description orelse try namesOf(alloc, node.described_by, by_id);
+}
+
+/// What the nodes that `labelled_by` or `described_by` lists say, or null
+/// if that's nothing. They may be hidden, as in ARIA.
+fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ids) |id| {
+        const node = by_id.get(id) orelse continue;
+        const text = node.label orelse if (node.protected) null else node.value;
+        if (text) |t| if (t.len > 0) {
+            if (out.items.len > 0) try out.append(alloc, ' ');
+            try out.appendSlice(alloc, t);
+        };
+    }
+    return if (out.items.len > 0) out.items else null;
 }
 
 /// The text of the node, for text fields.
@@ -728,14 +750,14 @@ pub const SemanticNode = extern struct {
         self.unref();
     }
 
-    fn update(self: *Self, node: *const osc508.Node) void {
+    fn update(self: *Self, node: *const osc508.Node, label: ?[]const u8, description: ?[]const u8) void {
         const alloc = Application.default().allocator();
         const acc = self.as(gtk.Accessible);
         const p = self.private();
 
         // Properties.
-        setString(acc, .label, platformLabel(node));
-        setString(acc, .description, node.description);
+        setString(acc, .label, label);
+        setString(acc, .description, description);
         setString(acc, .placeholder, node.placeholder);
         setBool(acc, .multi_line, node.multiline);
         setBool(acc, .multi_selectable, node.multiselectable);
@@ -1038,13 +1060,10 @@ fn setTristateState(acc: *gtk.Accessible, state: gtk.AccessibleState, v: gtk.Acc
     setEnumState(acc, state, @backingInt(v));
 }
 
+/// GTK reads an enum passed as a GValue as an int, which fails and gives 0
+/// (seen in 4.24), so these are passed as arguments.
 fn setEnumState(acc: *gtk.Accessible, state: gtk.AccessibleState, v: c_int) void {
-    var value = std.mem.zeroes(gobject.Value);
-    gtk.AccessibleState.initValue(state, &value);
-    defer value.unset();
-    value.setEnum(v);
-    var states = [_]gtk.AccessibleState{state};
-    acc.updateStateValue(1, &states, @ptrCast(&value));
+    acc.updateState(state, v, @as(c_int, -1));
 }
 
 fn setIntRelation(acc: *gtk.Accessible, rel: gtk.AccessibleRelation, v: ?u32) void {
@@ -1181,5 +1200,27 @@ test "roles, and the text of protected nodes" {
 
     const password: osc508.Node = .{ .id = 1, .role = "textbox", .value = "hunter2", .protected = true };
     try testing.expectEqualStrings("", platformText(&password));
-    try testing.expectEqual(null, platformLabel(&password));
+    const none: Nodes = .empty;
+    try testing.expectEqual(null, try platformLabel(testing.allocator, &password, &none));
+}
+
+test "names and descriptions come from other nodes when there's no text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "dialog", .labelled_by = &.{ 2, 9, 3 }, .described_by = &.{4}, .children = &.{ 2, 3, 4, 5, 6 } },
+        .{ .id = 2, .role = "text", .value = "Basket" },
+        .{ .id = 3, .role = "text", .label = "Pick some", .value = "?" },
+        .{ .id = 4, .role = "text", .value = "At least one" },
+        .{ .id = 5, .role = "list", .label = "Fruit", .description = "Fresh", .labelled_by = &.{2}, .described_by = &.{4} },
+        .{ .id = 6, .role = "group", .labelled_by = &.{7} },
+        .{ .id = 7, .role = "textbox", .value = "hunter2", .protected = true },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    try testing.expectEqualStrings("Basket Pick some", (try platformLabel(alloc, &nodes[0], &tree.by_id)).?);
+    try testing.expectEqualStrings("At least one", (try platformDescription(alloc, &nodes[0], &tree.by_id)).?);
+    try testing.expectEqualStrings("Fruit", (try platformLabel(alloc, &nodes[4], &tree.by_id)).?);
+    try testing.expectEqualStrings("Fresh", (try platformDescription(alloc, &nodes[4], &tree.by_id)).?);
+    try testing.expectEqual(null, try platformLabel(alloc, &nodes[5], &tree.by_id));
 }
