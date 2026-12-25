@@ -123,6 +123,23 @@ struct SemanticTreeTests {
         #expect(posted(.uiElementDestroyed, on: list))
     }
 
+    @Test func optionsSayTheirNameAndWhetherTheyAreChecked() throws {
+        try show([node(1, "listbox", ["children": [2, 3]]),
+                  node(2, "option", ["label": "Basil", "checked": false, "selected": true]), node(3, "option", ["label": "Thyme"])], focus: 2)
+        let (basil, thyme) = (try element(2), try element(3))
+        #expect(basil.accessibilityRole() == .checkBox && basil.accessibilityLabel() == "Basil")
+        #expect(basil.accessibilityValue() as? NSNumber == 0)
+        #expect(try element(1).accessibilitySelectedChildren() as? [SemanticTreeElement] == [basil])
+        #expect(thyme.accessibilityRole() == .staticText && thyme.accessibilityLabel() == nil)
+        #expect(thyme.accessibilityValue() as? String == "Thyme")
+
+        try show([node(1, "listbox", ["children": [2, 3]]),
+                  node(2, "option", ["label": "Basil", "checked": true, "selected": true]), node(3, "option", ["label": "Thyme"])], focus: 2)
+        #expect(try element(2) === basil)
+        #expect(basil.accessibilityValue() as? NSNumber == 1)
+        #expect(posted(.valueChanged, on: basil))
+    }
+
     @Test func focusIsFollowedOnlyInTheSurfaceInUse() throws {
         let items = [node(1, "listbox", ["children": [2, 3]]), node(2, "option"), node(3, "option")]
         try show(items, focus: 2)
