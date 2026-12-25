@@ -173,6 +173,38 @@ struct SemanticTreeTests {
         #expect(program.announced == [])
     }
 
+    @Test func countsWaitForATickedItem() throws {
+        var waiting: [() -> Void] = []
+        presenter.later = { waiting.append($1) }
+        defer { presenter.later = { $1() } }
+        func show(_ basil: Bool, _ thyme: Bool, _ text: String, focus: Int = 2, role: String = "status") throws {
+            waiting = []
+            try self.show([node(1, "listbox", ["children": [2, 3, 4]]), node(2, "option", ["label": "Basil", "checked": basil]),
+                           node(3, "option", ["label": "Thyme", "checked": thyme]), node(4, role, ["label": text])], focus: focus)
+        }
+        try show(false, false, "0 packed")
+        try show(true, false, "1 packed")
+        #expect(program.announced == [] && waiting.count == 1)
+        waiting.forEach { $0() }
+        #expect(program.announced == ["1 packed"])
+        // Nothing else waits: a count by itself, another item's state, or a move.
+        try show(true, false, "one packed")
+        #expect(program.announced == ["one packed"])
+        try show(true, true, "2 packed")
+        #expect(program.announced == ["2 packed"])
+        try show(true, true, "both packed", focus: 3)
+        #expect(program.announced == ["both packed"])
+        // An old count isn't said, and an alert doesn't wait.
+        try show(true, false, "1 packed", focus: 3)
+        let old = waiting
+        try show(true, true, "2 packed", focus: 3)
+        old.forEach { $0() }
+        #expect(program.announced == [])
+        try show(true, true, "Full", focus: 3, role: "alert")
+        try show(true, false, "Not full", focus: 3, role: "alert")
+        #expect(program.announced == ["Not full"])
+    }
+
     @Test func dialogsAreIntroducedOnceWhenTheFocusMovesIn() throws {
         let nodes = { (role: String, fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "button", ["label": "Delete"]),
