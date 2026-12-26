@@ -157,6 +157,10 @@ pub const Message = union(enum) {
     /// Selected search index change
     search_selected: ?usize,
 
+    /// The program's OSC 508 tree changed, or it has something to
+    /// announce.
+    semantic_tree_changed,
+
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
 

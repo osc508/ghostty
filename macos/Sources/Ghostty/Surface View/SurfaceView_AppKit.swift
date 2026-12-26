@@ -223,6 +223,18 @@ extension Ghostty {
         private(set) var cachedScreenContents: CachedValue<String>
         private(set) var cachedVisibleContents: CachedValue<String>
 
+        /// The interface of the program in this surface, if it describes it.
+        private(set) lazy var semanticTree = SemanticTreePresenter(view: self, source: .init(
+            tree: { [weak self] in self?.surfaceModel?.semanticTree() },
+            announcements: { [weak self] in self?.surfaceModel?.takeSemanticTreeAnnouncements() },
+            setWanted: { [weak self] in self?.surfaceModel?.setSemanticTreeWanted($0) },
+            perform: { [weak self] in self?.surfaceModel?.performSemanticTreeAction($1, on: $0) ?? false },
+            isFocused: { [weak self] in
+                guard let self, let window = self.window else { return false }
+                return window.isKeyWindow && window.firstResponder === self
+            }
+        ))
+
         /// Event monitor (see individual events for why)
         private var eventMonitor: Any?
 
@@ -393,6 +405,7 @@ extension Ghostty {
                 return
             }
             self.surfaceModel = Ghostty.Surface(cSurface: surface)
+            semanticTree.start()
 
             // Setup our tracking area so we get mouse moved events
             updateTrackingAreas()
@@ -2358,8 +2371,9 @@ extension Ghostty.SurfaceView {
     /// understand what kind of content this view contains and how users can interact with it.
     override func accessibilityRole() -> NSAccessibility.Role? {
         /// We use .textArea because the terminal surface is essentially an editable text area
-        /// where users can input commands and view output.
-        return .textArea
+        /// where users can input commands and view output. If the program describes its
+        /// interface instead, we only contain that.
+        return semanticTree.replacesText ? .group : .textArea
     }
 
     override func accessibilityHelp() -> String? {
@@ -2367,20 +2381,41 @@ extension Ghostty.SurfaceView {
     }
 
     override func accessibilityValue() -> Any? {
-        return cachedScreenContents.get()
+        return semanticTree.replacesText ? nil : accessibilityContents
+    }
+
+    /// The text of the terminal. If the program describes its interface instead, its
+    /// elements have the text, and reading it here too would say everything twice.
+    private var accessibilityContents: String {
+        return semanticTree.replacesText ? "" : cachedScreenContents.get()
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        semanticTree.noteQuery()
+        return semanticTree.root.map { [$0] } ?? super.accessibilityChildren()
+    }
+
+    /// Where the user is in the program's interface, so that assistive technology
+    /// follows it rather than the surface.
+    override var accessibilityFocusedUIElement: Any? {
+        return semanticTree.focused ?? super.accessibilityFocusedUIElement
+    }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        return semanticTree.hitTest(point) ?? super.accessibilityHitTest(point)
     }
 
     /// Returns the range of text that is currently selected in the terminal.
     /// This allows VoiceOver and other assistive technologies to understand
     /// what text the user has selected.
     override func accessibilitySelectedTextRange() -> NSRange {
-        return selectedRange()
+        return semanticTree.replacesText ? NSRange(location: 0, length: 0) : selectedRange()
     }
 
     /// Returns the currently selected text as a string.
     /// This allows assistive technologies to read the selected content.
     override func accessibilitySelectedText() -> String? {
-        guard let surface = self.surface else { return nil }
+        guard !semanticTree.replacesText, let surface = self.surface else { return nil }
 
         // Attempt to read the selection
         var text = ghostty_text_s()
@@ -2394,21 +2429,21 @@ extension Ghostty.SurfaceView {
     /// Returns the number of characters in the terminal content.
     /// This helps assistive technologies understand the size of the content.
     override func accessibilityNumberOfCharacters() -> Int {
-        let content = cachedScreenContents.get()
+        let content = accessibilityContents
         return content.count
     }
 
     /// Returns the visible character range for the terminal.
     /// For terminals, we typically show all content as visible.
     override func accessibilityVisibleCharacterRange() -> NSRange {
-        let content = cachedScreenContents.get()
+        let content = accessibilityContents
         return NSRange(location: 0, length: content.count)
     }
 
     /// Returns the line number for a given character index.
     /// This helps assistive technologies navigate by line.
     override func accessibilityLine(for index: Int) -> Int {
-        let content = cachedScreenContents.get()
+        let content = accessibilityContents
         let substring = String(content.prefix(index))
         return substring.components(separatedBy: .newlines).count - 1
     }
@@ -2416,7 +2451,7 @@ extension Ghostty.SurfaceView {
     /// Returns a substring for the given range.
     /// This allows assistive technologies to read specific portions of the content.
     override func accessibilityString(for range: NSRange) -> String? {
-        let content = cachedScreenContents.get()
+        let content = accessibilityContents
         guard let swiftRange = Range(range, in: content) else { return nil }
         return String(content[swiftRange])
     }

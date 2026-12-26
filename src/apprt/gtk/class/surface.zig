@@ -32,6 +32,7 @@ const ResizeOverlay = @import("resize_overlay.zig").ResizeOverlay;
 const SearchOverlay = @import("search_overlay.zig").SearchOverlay;
 const KeyStateOverlay = @import("key_state_overlay.zig").KeyStateOverlay;
 const A11y = @import("surface_a11y.zig");
+const SemanticTree = @import("surface_semantic_tree.zig");
 const ChildExited = @import("surface_child_exited.zig").SurfaceChildExited;
 const ClipboardConfirmationDialog = @import("clipboard_confirmation_dialog.zig").ClipboardConfirmationDialog;
 const TitleDialog = @import("title_dialog.zig").TitleDialog;
@@ -55,6 +56,7 @@ pub const Surface = extern struct {
     pub const Implements = [_]type{
         gtk.Scrollable,
         gtk.AccessibleText,
+        gtk.Accessible,
     };
     pub const getGObjectType = gobject.ext.defineClass(Self, .{
         .name = "GhosttySurface",
@@ -66,6 +68,10 @@ pub const Surface = extern struct {
             gobject.ext.implement(gtk.Scrollable, .{}),
             gobject.ext.implement(gtk.AccessibleText, .{
                 .init = &A11y.initAccessibleTextInterface,
+            }),
+            // Overrides GtkWidget's, to put the OSC 508 tree first.
+            gobject.ext.implement(gtk.Accessible, .{
+                .init = &initAccessibleInterface,
             }),
         },
     });
@@ -730,6 +736,10 @@ pub const Surface = extern struct {
         // Accessibility state for GtkAccessibleText; see surface_a11y.zig.
         a11y: A11y = .{},
 
+        // The tree the program describes itself with (OSC 508); see
+        // surface_semantic_tree.zig.
+        semantic_tree: SemanticTree = .{},
+
         // Gtk.Scrollable interface adjustments
         hadj: ?*gtk.Adjustment = null,
         vadj: ?*gtk.Adjustment = null,
@@ -802,6 +812,39 @@ pub const Surface = extern struct {
     /// The accessibility state for this surface.
     pub fn a11y(self: *Self) *A11y {
         return &self.private().a11y;
+    }
+
+    /// The OSC 508 tree of the program in this surface.
+    pub fn semanticTree(self: *Self) *SemanticTree {
+        return &self.private().semantic_tree;
+    }
+
+    /// Whether what the user types goes to this surface.
+    pub fn isFocused(self: *Self) bool {
+        return self.private().focused;
+    }
+
+    /// The program's OSC 508 tree changed, or it has something to say.
+    pub fn semanticTreeChanged(self: *Self) void {
+        self.private().semantic_tree.changed(self);
+    }
+
+    fn initAccessibleInterface(iface: *gtk.AccessibleInterface) callconv(.c) void {
+        parent_accessible_first_child = iface.f_get_first_accessible_child;
+        iface.f_get_first_accessible_child = &getFirstAccessibleChild;
+    }
+
+    var parent_accessible_first_child: ?*const fn (*gtk.Accessible) callconv(.c) ?*gtk.Accessible = null;
+
+    /// The OSC 508 tree comes ahead of the widgets in the surface. Being
+    /// asked for it is also the only sign that something wants it.
+    fn getFirstAccessibleChild(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        const self = gobject.ext.cast(Self, acc) orelse return null;
+        const tree = self.semanticTree();
+        tree.noteQuery(self);
+        if (tree.firstChild()) |root| return @ptrCast(root.as(gobject.Object).ref());
+        const f = parent_accessible_first_child orelse return null;
+        return f(acc);
     }
 
     pub fn rt(self: *Self) *ApprtSurface {
@@ -1930,6 +1973,9 @@ pub const Surface = extern struct {
     fn dispose(self: *Self) callconv(.c) void {
         const priv = self.private();
 
+        // The tree's nodes point back at the surface.
+        priv.semantic_tree.deinit(Application.default().allocator());
+
         self.clearDesktopNotifications();
 
         if (priv.config) |v| {
@@ -2959,6 +3005,7 @@ pub const Surface = extern struct {
 
         _ = glib.idleAddOnce(idleFocus, self.ref());
         self.as(gobject.Object).notifyByPspec(properties.focused.impl.param_spec);
+        priv.semantic_tree.focusChanged(self);
 
         // Bell state and desktop notifications clear when we gain focus.
         if (focused) {

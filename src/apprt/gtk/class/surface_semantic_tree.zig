@@ -1,0 +1,1363 @@
+//! Presents the tree a program describes its interface with (OSC 508) to
+//! assistive technologies, as GtkAccessible objects under the surface.
+//!
+//! Each node of the tree is a `GhosttySemanticNode`, which is a GObject
+//! but not a widget. The tree hangs under the surface, ahead of its widget
+//! children. GTK has no public way to say that the children of a
+//! non-widget accessible changed, but it sends a child-added or
+//! child-removed event when the `hidden` state of one changes, so that's
+//! what is used here.
+//!
+//! Sync with: `SemanticTreePresenter` in the macOS app.
+const Presenter = @This();
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const glib = @import("glib");
+const gobject = @import("gobject");
+const gtk = @import("gtk");
+
+const osc508 = @import("../../../terminal/main.zig").osc508;
+const unicode = @import("../../../unicode/main.zig");
+const scale_util = @import("../scale.zig");
+const Common = @import("../class.zig").Common;
+const Application = @import("application.zig").Application;
+const Surface = @import("surface.zig").Surface;
+const CoreSurface = @import("../../../Surface.zig");
+const Snapshot = CoreSurface.SemanticTreeSnapshot;
+
+const log = std.log.scoped(.gtk_ghostty_semantic_tree);
+
+/// The nodes by id. Each holds a reference.
+nodes: std.AutoHashMapUnmanaged(u32, *SemanticNode) = .empty,
+
+/// The node of the root, if there's a tree.
+root: ?*SemanticNode = null,
+
+/// The node that has the focus as far as assistive technologies know.
+focused: ?*SemanticNode = null,
+
+/// The node the user is at in the program, whether or not the surface
+/// has the focus.
+focus_id: ?u32 = null,
+
+/// Whether that node was checked.
+focus_checked: @FieldType(osc508.Node, "checked") = null,
+
+/// The item a focused text field said was current, and a hash of what
+/// was said about it, so it's read again only when it changes.
+active_said: ?struct { id: u32, hash: u64 } = null,
+
+/// What each live region said last time.
+live: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+
+/// Whether the tree stands in for the text of the surface.
+replaces_text: bool = false,
+
+/// Whether the core has been told that trees are wanted.
+wanted: bool = false,
+
+refresh_source: ?c_uint = null,
+
+/// The node that had the focus and went, which stays until `left_until`.
+left: ?*SemanticNode = null,
+left_until: i64 = 0,
+
+/// Until when only alerts are announced.
+quiet_until: i64 = 0,
+
+/// The tree is gone, and until when the last one stays.
+end: ?i64 = null,
+
+/// Looks again once something that was held back may be said.
+later_source: ?c_uint = null,
+later: i64 = 0,
+
+pub fn deinit(self: *Presenter, alloc: Allocator) void {
+    if (self.refresh_source) |id| {
+        if (glib.Source.remove(id) == 0) log.warn("unable to remove the refresh source", .{});
+    }
+    if (self.later_source) |id| {
+        if (glib.Source.remove(id) == 0) log.warn("unable to remove the timer", .{});
+    }
+    self.dropAll(alloc);
+    self.nodes.deinit(alloc);
+    self.live.deinit(alloc);
+    self.* = .{};
+}
+
+fn dropAll(self: *Presenter, alloc: Allocator) void {
+    var it = self.nodes.valueIterator();
+    while (it.next()) |node| node.*.release();
+    self.nodes.clearRetainingCapacity();
+    if (self.left) |node| node.release();
+    self.left = null;
+    self.clearLive(alloc);
+    self.root = null;
+    self.focused = null;
+    self.focus_id = null;
+    self.active_said = null;
+    self.replaces_text = false;
+}
+
+fn clearLive(self: *Presenter, alloc: Allocator) void {
+    var it = self.live.valueIterator();
+    while (it.next()) |text| alloc.free(text.*);
+    self.live.clearRetainingCapacity();
+}
+
+/// Something asked what's in the surface, so ask programs for trees. GTK
+/// doesn't say when assistive technologies go away, so this stays on.
+pub fn noteQuery(self: *Presenter, surface: *Surface) void {
+    if (self.wanted) return;
+    const core = surface.core() orelse return;
+    self.wanted = true;
+    log.debug("semantic trees wanted", .{});
+    core.setSemanticTreeWanted(true) catch |err| {
+        log.warn("unable to ask for semantic trees err={}", .{err});
+        self.wanted = false;
+    };
+}
+
+/// The first accessible child of the surface, before its widgets.
+pub fn firstChild(self: *Presenter) ?*gtk.Accessible {
+    const root = self.root orelse return null;
+    return root.as(gtk.Accessible);
+}
+
+/// The tree changed, or there's something to announce. Programs can
+/// update far more often than anyone can listen, so the latest tree is
+/// only read once per pass of the main loop.
+pub fn changed(self: *Presenter, surface: *Surface) void {
+    if (self.refresh_source != null) return;
+    self.refresh_source = glib.idleAddFull(glib.PRIORITY_DEFAULT, refreshCallback, surface, null);
+}
+
+fn refreshCallback(ud: ?*anyopaque) callconv(.c) c_int {
+    const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
+    const self = surface.semanticTree();
+    self.refresh_source = null;
+    self.refresh(surface) catch |err| {
+        // The nodes may be half linked, so start again from none.
+        log.warn("unable to present the semantic tree err={}", .{err});
+        self.dropAll(Application.default().allocator());
+    };
+    return 0;
+}
+
+/// Refreshes again at a time from `glib.getMonotonicTime`.
+fn refreshAt(self: *Presenter, surface: *Surface, time: i64) void {
+    if (self.later_source) |id| {
+        if (self.later <= time) return;
+        if (glib.Source.remove(id) == 0) log.warn("unable to remove the timer", .{});
+    }
+    self.later = time;
+    const wait = @divFloor(@max(time - glib.getMonotonicTime(), 0), 1000) + 1;
+    self.later_source = glib.timeoutAdd(@intCast(wait), laterCallback, surface);
+}
+
+fn laterCallback(ud: ?*anyopaque) callconv(.c) c_int {
+    const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
+    const self = surface.semanticTree();
+    self.later_source = null;
+    self.changed(surface);
+    return 0;
+}
+
+/// The surface gained or lost the keyboard focus. The node's focus is
+/// sent on the next pass of the main loop, after GTK's for the surface.
+pub fn focusChanged(self: *Presenter, surface: *Surface) void {
+    if (self.nodes.count() == 0) return;
+    self.changed(surface);
+}
+
+//---------------------------------------------------------------
+// Updates
+
+const Nodes = std.AutoHashMapUnmanaged(u32, *const osc508.Node);
+const Ids = std.AutoHashMapUnmanaged(u32, void);
+
+fn refresh(self: *Presenter, surface: *Surface) !void {
+    const alloc = Application.default().allocator();
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+
+    const core = surface.core() orelse return self.dropAll(alloc);
+    const snapshot = try core.semanticTreeSnapshot(tmp);
+    const snap: ?*const Snapshot = if (snapshot) |*s| s else null;
+
+    // What's there when a program appears isn't news.
+    const first = self.root == null;
+
+    // Programs take their tree away before they clear the screen, and Orca
+    // would read what they had drawn. So the last tree stays for a moment.
+    if (snap != null or first) {
+        self.end = null;
+    } else {
+        const end = self.end orelse glib.getMonotonicTime() + 300 * std.time.us_per_ms;
+        self.end = end;
+        if (glib.getMonotonicTime() < end) {
+            self.refreshAt(surface, end);
+            return self.announceRequests(core, tmp, surface);
+        }
+        self.end = null;
+    }
+
+    // Index the new nodes and find each one's parent.
+    var by_id: Nodes = .empty;
+    var parent_of: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    if (snap) |s| {
+        for (s.tree.nodes) |*node| try by_id.put(tmp, node.id, node);
+        for (s.tree.nodes) |*node| for (node.children) |child| {
+            try parent_of.put(tmp, child, node.id);
+        };
+    }
+
+    // The nodes that are shown: reachable from the root, and not hidden.
+    var shown: Ids = .empty;
+    if (snap) |s| if (by_id.get(s.tree.root)) |root| {
+        var stack: std.ArrayList(*const osc508.Node) = .empty;
+        try stack.append(tmp, root);
+        while (stack.pop()) |node| {
+            if (node.hidden or shown.contains(node.id)) continue;
+            try shown.put(tmp, node.id, {});
+            for (node.children) |child| if (by_id.get(child)) |c| try stack.append(tmp, c);
+        }
+    };
+
+    // Take away nodes that went, or whose parent or role changed, while
+    // GTK still sees the tree as it was, so that it can say where they were.
+    var gone: std.ArrayList(*SemanticNode) = .empty;
+    var gone_ids: Ids = .empty;
+    {
+        var it = self.nodes.iterator();
+        while (it.next()) |entry| {
+            const obj = entry.value_ptr.*;
+            const id = entry.key_ptr.*;
+            const keep = shown.contains(id) and blk: {
+                const node = by_id.get(id).?;
+                const new_parent = parent_of.get(id);
+                break :blk platformRole(node) == obj.private().role and
+                    new_parent == obj.private().parent_id;
+            };
+            if (keep) continue;
+            try gone.append(tmp, obj);
+            try gone_ids.put(tmp, id, {});
+        }
+    }
+    for (gone.items) |obj| {
+        const p = obj.private();
+        // Only the top of a subtree that goes needs an event.
+        const parent_gone = if (p.parent_id) |pid| gone_ids.contains(pid) else false;
+        if (!parent_gone) setHidden(obj.as(gtk.Accessible), true);
+    }
+    // A screen reader compares where the focus was with where it is now, and
+    // only says what's new around it. By the time it does, the node that had
+    // the focus can be gone, such as an item that was filtered out or
+    // scrolled away, and then it reads everything around the new one again.
+    // So it stays for a moment, out of sight, in what's left of where it was.
+    const now = glib.getMonotonicTime();
+    if (self.left) |node| {
+        const parent_gone = if (node.private().parent_id) |id| gone_ids.contains(id) else false;
+        if (now >= self.left_until or parent_gone) {
+            node.release();
+            self.left = null;
+        }
+    }
+    if (self.focused) |f| if (gone_ids.contains(f.private().id)) {
+        self.focused = null;
+        if (shown.count() > 0) {
+            if (self.left) |node| node.release();
+            self.left = f;
+            self.left_until = now + std.time.us_per_s;
+            var parent = f.private().parent_id;
+            while (parent) |id| {
+                if (!gone_ids.contains(id)) break;
+                parent = if (self.nodes.get(id)) |node| node.private().parent_id else null;
+            }
+            const p = f.private();
+            p.parent_id = parent;
+            p.first_child = null;
+            p.next = null;
+            const acc = f.as(gtk.Accessible);
+            setHidden(acc, true);
+            const kept = if (parent) |id| self.nodes.get(id) else null;
+            acc.setAccessibleParent(if (kept) |node| node.as(gtk.Accessible) else surface.as(gtk.Accessible), null);
+        }
+    };
+    if (self.left != null) self.refreshAt(surface, self.left_until);
+    for (gone.items) |obj| {
+        _ = self.nodes.remove(obj.private().id);
+        if (obj != self.left) obj.release();
+    }
+    log.debug("semantic tree refresh nodes={} shown={} gone={}", .{
+        if (snap) |v| v.tree.nodes.len else 0, shown.count(), gone.items.len,
+    });
+    if (shown.count() == 0) {
+        self.dropAll(alloc);
+        return self.announceRequests(core, tmp, surface);
+    }
+    const s = snap.?;
+    self.replaces_text = s.tree.presentation == .replace;
+
+    // Make the nodes that are new.
+    var added: std.ArrayList(*SemanticNode) = .empty;
+    {
+        var it = shown.keyIterator();
+        while (it.next()) |id| {
+            if (self.nodes.contains(id.*)) continue;
+            const node = by_id.get(id.*).?;
+            const obj = SemanticNode.new(surface, node);
+            obj.private().parent_id = parent_of.get(node.id);
+            self.nodes.put(alloc, node.id, obj) catch |err| {
+                obj.release();
+                return err;
+            };
+            try added.append(tmp, obj);
+        }
+    }
+
+    self.root = self.nodes.get(s.tree.root);
+
+    // Frames first, since a node without bounds covers its children.
+    var frames: std.AutoHashMapUnmanaged(u32, Rect) = .empty;
+    const widget = surface.as(gtk.Widget);
+    const cells: Cells = .init(
+        s,
+        scale_util.widgetSurfaceScale(widget),
+        .{ .w = widget.getWidth(), .h = widget.getHeight() },
+    );
+    _ = try cells.frameOf(tmp, s.tree.root, &by_id, &shown, &frames);
+
+    // Link the nodes up and bring their attributes up to date.
+    var it = self.nodes.iterator();
+    while (it.next()) |entry| {
+        const obj = entry.value_ptr.*;
+        const node = by_id.get(entry.key_ptr.*).?;
+        const p = obj.private();
+
+        p.first_child = null;
+        var last: ?*SemanticNode = null;
+        for (node.children) |child_id| {
+            if (!shown.contains(child_id)) continue;
+            const child = self.nodes.get(child_id) orelse continue;
+            if (last) |l| l.private().next = child.as(gtk.Accessible) else p.first_child = child;
+            last = child;
+        }
+        if (last) |l| l.private().next = null;
+
+        const frame = frames.get(node.id) orelse Rect{};
+        const parent_frame = if (p.parent_id) |pid| frames.get(pid) orelse Rect{} else Rect{};
+        p.bounds = .{
+            frame.x - parent_frame.x,
+            frame.y - parent_frame.y,
+            frame.w,
+            frame.h,
+        };
+        p.focusable = isFocusable(node);
+        obj.update(
+            node,
+            try platformLabel(tmp, node, &by_id),
+            try platformDescription(tmp, node, &by_id),
+            try platformText(tmp, node),
+        );
+    }
+
+    // The root comes ahead of the surface's own widget children.
+    const root = self.root.?;
+    root.private().next = if (surface.as(gtk.Widget).getFirstChild()) |w| w.as(gtk.Accessible) else null;
+    it = self.nodes.iterator();
+    while (it.next()) |entry| {
+        const obj = entry.value_ptr.*;
+        const p = obj.private();
+        const parent: *gtk.Accessible = if (p.parent_id) |pid|
+            (self.nodes.get(pid) orelse root).as(gtk.Accessible)
+        else
+            surface.as(gtk.Accessible);
+        obj.as(gtk.Accessible).setAccessibleParent(parent, p.next);
+    }
+
+    // Now that GTK can find them, show the new nodes, which also tells
+    // GTK that they were added.
+    for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
+
+    const old_focus = self.focus_id;
+    self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
+    // Ticking an item often changes a count too. Orca says the count first,
+    // unless it comes a little later.
+    const checked = if (self.focus_id) |id| if (by_id.get(id)) |node| node.checked else null else null;
+    if (old_focus != null and old_focus == self.focus_id and checked != self.focus_checked) {
+        self.quiet_until = now + 150 * std.time.us_per_ms;
+    }
+    self.focus_checked = checked;
+    self.updateFocus(surface);
+    try self.announceActive(tmp, surface, s, &by_id, &shown);
+    try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
+    try self.announceRequests(core, tmp, surface);
+}
+
+/// The node the user is at: the focus, or the item a list that keeps the
+/// focus itself says is current. With a text field it's the field. If the
+/// focus is hidden, it's the nearest node around it that isn't.
+fn focusTarget(
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    parent_of: *const std.AutoHashMapUnmanaged(u32, u32),
+    shown: *const Ids,
+) ?u32 {
+    const node = by_id.get(s.tree.focus) orelse return null;
+    if (!shown.contains(node.id)) {
+        var id = node.id;
+        while (!shown.contains(id)) id = parent_of.get(id) orelse return null;
+        return id;
+    }
+    if (!isTextField(node)) if (node.active) |active| {
+        if (shown.contains(active)) return active;
+    };
+    return node.id;
+}
+
+/// Only the node of a focused surface has the focus.
+fn updateFocus(self: *Presenter, surface: *Surface) void {
+    const target: ?*SemanticNode = if (!surface.isFocused())
+        null
+    else if (self.focus_id) |id| self.nodes.get(id) else null;
+    const old = self.focused;
+    if (old == target) return;
+    if (old) |o| {
+        o.private().focused = false;
+        o.as(gtk.Accessible).updatePlatformState(.focused);
+    }
+    if (target) |t| {
+        t.private().focused = true;
+        t.as(gtk.Accessible).updatePlatformState(.focused);
+    }
+    self.focused = target;
+}
+
+//---------------------------------------------------------------
+// Announcements
+
+fn announceLive(
+    self: *Presenter,
+    alloc: Allocator,
+    tmp: Allocator,
+    surface: *Surface,
+    first: bool,
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) Allocator.Error!void {
+    var next: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    errdefer {
+        var it = next.valueIterator();
+        while (it.next()) |text| alloc.free(text.*);
+        next.deinit(alloc);
+    }
+    for (s.tree.nodes) |*node| {
+        const live = liveness(node);
+        if (live == .off or !shown.contains(node.id)) continue;
+        var buf: std.ArrayList(u8) = .empty;
+        try textOf(tmp, &buf, node, by_id, shown);
+        const text = buf.items;
+        const old = self.live.get(node.id);
+        const news = isNews(old, text, first, live);
+        const held = news and live != .assertive and glib.getMonotonicTime() < self.quiet_until;
+        if (held) self.refreshAt(surface, self.quiet_until);
+        // What's held back is still news the next time.
+        if (if (held) old else text) |said| {
+            try next.ensureUnusedCapacity(alloc, 1);
+            next.putAssumeCapacity(node.id, try alloc.dupe(u8, said));
+        }
+        if (news and !held) self.announce(alloc, surface, text, live == .assertive);
+    }
+    self.clearLive(alloc);
+    self.live.deinit(alloc);
+    self.live = next;
+}
+
+/// Reads the item that a focused text field says is current, since the
+/// focus stays on the field. GTK can't tell AT-SPI about an active
+/// descendant, so without this Orca says nothing as the user moves
+/// through a list they're filtering.
+fn announceActive(
+    self: *Presenter,
+    tmp: Allocator,
+    surface: *Surface,
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) Allocator.Error!void {
+    const item = activeItem(s, by_id, shown) orelse {
+        self.active_said = null;
+        return;
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    try textOf(tmp, &buf, item, by_id, shown);
+    const hash = std.hash.Wyhash.hash(0, buf.items);
+    if (self.active_said) |said| {
+        if (said.id == item.id and said.hash == hash) return;
+    }
+    self.active_said = .{ .id = item.id, .hash = hash };
+    if (buf.items.len > 0) self.announce(tmp, surface, buf.items, false);
+}
+
+/// The item `active` names on a focused text field, if it's shown.
+fn activeItem(
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) ?*const osc508.Node {
+    const field = by_id.get(s.tree.focus) orelse return null;
+    if (!shown.contains(field.id) or !isTextField(field)) return null;
+    const id = field.active orelse return null;
+    if (!shown.contains(id)) return null;
+    return by_id.get(id);
+}
+
+/// Whether a live region that said `old`, or wasn't there, should be read
+/// now that it says `text`. What was already there when the program
+/// appeared isn't news, unless it's an alert.
+fn isNews(old: ?[]const u8, text: []const u8, first: bool, live: Live) bool {
+    if (text.len == 0) return false;
+    if (old) |o| return !std.mem.eql(u8, o, text);
+    return !first or live == .assertive;
+}
+
+fn textOf(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    node: *const osc508.Node,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) Allocator.Error!void {
+    const parts = [_]?[]const u8{ node.label, if (node.protected) null else node.value };
+    for (parts) |part| if (part) |text| if (text.len > 0) {
+        if (out.items.len > 0) try out.appendSlice(alloc, ", ");
+        try out.appendSlice(alloc, text);
+    };
+    for (node.children) |id| {
+        if (!shown.contains(id)) continue;
+        const child = by_id.get(id) orelse continue;
+        try textOf(alloc, out, child, by_id, shown);
+    }
+}
+
+fn announceRequests(self: *Presenter, core: *CoreSurface, tmp: Allocator, surface: *Surface) Allocator.Error!void {
+    for (try core.takeSemanticTreeAnnouncements(tmp)) |a| {
+        self.announce(tmp, surface, a.text, a.assertive);
+    }
+}
+
+/// Only the surface in use gets to speak. It speaks through the node
+/// with the focus when there is one: Orca handles an announcement with
+/// the script of the object it comes from, and drops it unless that's
+/// the script of the focus, which for a text field isn't the terminal's.
+fn announce(self: *const Presenter, alloc: Allocator, surface: *Surface, text: []const u8, assertive: bool) void {
+    if (!surface.isFocused()) return;
+    const z = alloc.dupeSentinel(u8, text, 0) catch return;
+    defer alloc.free(z);
+    const from: *gtk.Accessible = if (self.focused) |node| node.as(gtk.Accessible) else surface.as(gtk.Accessible);
+    from.announce(z, if (assertive) .high else .medium);
+}
+
+//---------------------------------------------------------------
+// Geometry
+
+const Rect = struct { x: c_int = 0, y: c_int = 0, w: c_int = 0, h: c_int = 0 };
+
+/// Where the program's cells are in the surface, in widget pixels.
+const Cells = struct {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    /// The surface itself, which nothing sticks out of.
+    whole: Rect,
+
+    fn init(s: *const Snapshot, scale: f64, whole: Rect) Cells {
+        const height = @as(f64, @floatFromInt(s.grid.cell_height)) / scale;
+        // Bounds are relative to the region, if there is one.
+        const top: f64 = if (s.tree.region) |region|
+            @as(f64, @floatFromInt(s.grid.cursor_row)) - @as(f64, @floatFromInt(region.above()))
+        else
+            0;
+        return .{
+            .x = @as(f64, @floatFromInt(s.grid.x)) / scale,
+            .y = @as(f64, @floatFromInt(s.grid.y)) / scale + top * height,
+            .width = @as(f64, @floatFromInt(s.grid.cell_width)) / scale,
+            .height = height,
+            .whole = whole,
+        };
+    }
+
+    /// The pixels that `[col, row, cols, rows]` covers. Programs can send
+    /// any number, so it's cut to the surface before it's made an integer.
+    fn rect(self: Cells, bounds: [4]i32) Rect {
+        const col: f64 = @floatFromInt(bounds[0]);
+        const row: f64 = @floatFromInt(bounds[1]);
+        const cols: f64 = @floatFromInt(@max(bounds[2], 0));
+        const rows: f64 = @floatFromInt(@max(bounds[3], 0));
+        const left = edge(@floor(self.x + col * self.width), self.whole.w);
+        const top = edge(@floor(self.y + row * self.height), self.whole.h);
+        const right = edge(@ceil(self.x + (col + cols) * self.width), self.whole.w);
+        const bottom = edge(@ceil(self.y + (row + rows) * self.height), self.whole.h);
+        return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
+    }
+
+    fn edge(value: f64, max: c_int) c_int {
+        return @intFromFloat(std.math.clamp(value, 0, @as(f64, @floatFromInt(@max(max, 0)))));
+    }
+
+    /// The part of the surface a node covers: its bounds, or else what its
+    /// children cover, or else everything. Also puts it in `frames`, with
+    /// those of everything below it.
+    fn frameOf(
+        self: Cells,
+        alloc: Allocator,
+        id: u32,
+        by_id: *const Nodes,
+        shown: *const Ids,
+        frames: *std.AutoHashMapUnmanaged(u32, Rect),
+    ) Allocator.Error!?Rect {
+        const node = by_id.get(id) orelse return null;
+        if (!shown.contains(id)) return null;
+
+        var children: ?Rect = null;
+        for (node.children) |child| {
+            const r = try self.frameOf(alloc, child, by_id, shown, frames) orelse continue;
+            if (!isBounded(by_id.get(child).?, by_id)) continue;
+            children = if (children) |c| unionOf(c, r) else r;
+        }
+        const result = if (node.bounds) |b| self.rect(b) else children orelse self.whole;
+        try frames.put(alloc, id, result);
+        return result;
+    }
+};
+
+/// Whether the node or anything below it says where it is.
+fn isBounded(node: *const osc508.Node, by_id: *const Nodes) bool {
+    if (node.bounds != null) return true;
+    for (node.children) |id| {
+        const child = by_id.get(id) orelse continue;
+        if (isBounded(child, by_id)) return true;
+    }
+    return false;
+}
+
+fn unionOf(a: Rect, b: Rect) Rect {
+    const x = @min(a.x, b.x);
+    const y = @min(a.y, b.y);
+    return .{ .x = x, .y = y, .w = @max(a.x + a.w, b.x + b.w) - x, .h = @max(a.y + a.h, b.y + b.h) - y };
+}
+
+//---------------------------------------------------------------
+// Roles and attributes
+
+const Live = enum { off, polite, assertive };
+
+fn liveness(node: *const osc508.Node) Live {
+    if (node.live) |l| return switch (l) {
+        .off => .off,
+        .polite => .polite,
+        .assertive => .assertive,
+    };
+    if (std.mem.eql(u8, node.role, "alert")) return .assertive;
+    if (std.mem.eql(u8, node.role, "status")) return .polite;
+    return .off;
+}
+
+fn isTextField(node: *const osc508.Node) bool {
+    const r = node.role;
+    return eql(r, "textbox") or eql(r, "searchbox") or
+        (eql(r, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
+}
+
+fn isFocusable(node: *const osc508.Node) bool {
+    if (node.disabled) return false;
+    if (node.actions.len > 0 or isTextField(node)) return true;
+    const focusable = [_][]const u8{
+        "button",   "link",     "checkbox",   "switch",           "radio",
+        "option",   "menuitem", "tab",        "menuitemcheckbox", "menuitemradio",
+        "treeitem", "slider",   "spinbutton", "gridcell",
+    };
+    for (focusable) |r| if (eql(node.role, r)) return true;
+    return false;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// GTK's role for one of OSC 508's, which follow ARIA's.
+fn platformRole(node: *const osc508.Node) gtk.AccessibleRole {
+    const role = node.role;
+    if (eql(role, "button")) return if (node.pressed != null) .toggle_button else .button;
+    const map = [_]struct { []const u8, gtk.AccessibleRole }{
+        .{ "alert", .alert },                         .{ "alertdialog", .alert_dialog },
+        .{ "application", .application },             .{ "article", .article },
+        .{ "banner", .banner },                       .{ "cell", .cell },
+        .{ "checkbox", .checkbox },                   .{ "columnheader", .column_header },
+        .{ "combobox", .combo_box },                  .{ "dialog", .dialog },
+        .{ "document", .document },                   .{ "form", .form },
+        .{ "grid", .grid },                           .{ "gridcell", .grid_cell },
+        .{ "group", .group },                         .{ "heading", .heading },
+        .{ "image", .img },                           .{ "link", .link },
+        .{ "list", .list },                           .{ "listbox", .list_box },
+        .{ "listitem", .list_item },                  .{ "log", .log },
+        .{ "main", .main },                           .{ "menu", .menu },
+        .{ "menubar", .menu_bar },                    .{ "menuitem", .menu_item },
+        .{ "menuitemcheckbox", .menu_item_checkbox }, .{ "menuitemradio", .menu_item_radio },
+        .{ "meter", .meter },                         .{ "navigation", .navigation },
+        .{ "note", .note },                           .{ "option", .list_item },
+        .{ "paragraph", .paragraph },                 .{ "progressbar", .progress_bar },
+        .{ "radio", .radio },                         .{ "radiogroup", .radio_group },
+        .{ "region", .region },                       .{ "row", .row },
+        .{ "rowheader", .row_header },                .{ "scrollbar", .scrollbar },
+        .{ "search", .search },                       .{ "searchbox", .search_box },
+        .{ "separator", .separator },                 .{ "slider", .slider },
+        .{ "spinbutton", .spin_button },              .{ "status", .status },
+        .{ "switch", .@"switch" },                    .{ "tab", .tab },
+        .{ "table", .table },                         .{ "tablist", .tab_list },
+        .{ "tabpanel", .tab_panel },                  .{ "terminal", .terminal },
+        .{ "text", .label },                          .{ "textbox", .text_box },
+        .{ "timer", .timer },                         .{ "toolbar", .toolbar },
+        .{ "tooltip", .tooltip },                     .{ "tree", .tree },
+        .{ "treegrid", .tree_grid },                  .{ "treeitem", .tree_item },
+    };
+    for (map) |entry| if (eql(role, entry[0])) return entry[1];
+    return .group;
+}
+
+/// Whether the platform reads this from its value rather than its label.
+fn readsValue(node: *const osc508.Node) bool {
+    return eql(node.role, "text") or eql(node.role, "option") or liveness(node) != .off;
+}
+
+/// The name assistive technologies read: the label, or else that of the
+/// nodes it's labelled by.
+fn platformLabel(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    if (node.label) |label| return label;
+    if (try namesOf(alloc, node.labelled_by, by_id)) |names| return names;
+    if (readsValue(node) and !node.protected) return node.value;
+    return null;
+}
+
+fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    return node.description orelse try namesOf(alloc, node.described_by, by_id);
+}
+
+/// What the nodes that `labelled_by` or `described_by` lists say, or null
+/// if that's nothing. They may be hidden, as in ARIA.
+fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (ids) |id| {
+        const node = by_id.get(id) orelse continue;
+        const text = node.label orelse if (node.protected) null else node.value;
+        if (text) |t| if (t.len > 0) {
+            if (out.items.len > 0) try out.append(alloc, ' ');
+            try out.appendSlice(alloc, t);
+        };
+    }
+    return if (out.items.len > 0) out.items else null;
+}
+
+/// The text of the node, for text fields and paragraphs. GTK gives
+/// paragraphs no name, so the label of one goes in its text.
+fn platformText(alloc: Allocator, node: *const osc508.Node) Allocator.Error![]const u8 {
+    const value = if (node.protected) "" else node.value orelse "";
+    if (platformRole(node) != .paragraph) return value;
+    const label = node.label orelse "";
+    if (label.len == 0) return value;
+    if (value.len == 0) return label;
+    return std.mem.concat(alloc, u8, &.{ label, " ", value });
+}
+
+fn setHidden(acc: *gtk.Accessible, hidden: bool) void {
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleState.initValue(.hidden, &value);
+    defer value.unset();
+    value.setBoolean(@intFromBool(hidden));
+    var states = [_]gtk.AccessibleState{.hidden};
+    acc.updateStateValue(1, &states, @ptrCast(&value));
+}
+
+//---------------------------------------------------------------
+// The accessible object of a node
+
+pub const SemanticNode = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = gobject.Object;
+    pub const Implements = [_]type{ gtk.Accessible, gtk.AccessibleText };
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticNode",
+        .classInit = &Class.init,
+        .parent_class = &Class.parent,
+        .private = .{ .Type = Private, .offset = &Private.offset },
+        .implements = &.{
+            gobject.ext.implement(gtk.Accessible, .{ .init = &initAccessible }),
+            gobject.ext.implement(gtk.AccessibleText, .{ .init = &initAccessibleText }),
+        },
+    });
+
+    pub const properties = struct {
+        pub const @"accessible-role" = struct {
+            pub const name = "accessible-role";
+            const impl = gobject.ext.defineProperty(
+                name,
+                Self,
+                gtk.AccessibleRole,
+                .{
+                    .default = .generic,
+                    .accessor = C.privateShallowFieldAccessor("role"),
+                },
+            );
+        };
+    };
+
+    const Private = struct {
+        id: u32 = 0,
+        role: gtk.AccessibleRole = .generic,
+        /// The surface this belongs to. Not a reference: the surface
+        /// drops its nodes before it goes.
+        surface: ?*Surface = null,
+        at_context: ?*gtk.ATContext = null,
+        parent_id: ?u32 = null,
+        first_child: ?*Self = null,
+        next: ?*gtk.Accessible = null,
+        bounds: [4]c_int = .{ 0, 0, 0, 0 },
+        focusable: bool = false,
+        focused: bool = false,
+        /// The text of text fields, owned, and the caret in it.
+        text: [:0]const u8 = "",
+        caret: c_uint = 0,
+        sel: ?[2]c_uint = null,
+
+        pub var offset: c_int = 0;
+    };
+
+    fn new(surface: *Surface, node: *const osc508.Node) *Self {
+        const self = gobject.ext.newInstance(Self, .{});
+        const p = self.private();
+        p.id = node.id;
+        p.surface = surface;
+        p.role = platformRole(node);
+        // Hidden until it's linked into the tree, so that showing it
+        // then tells GTK it was added.
+        setHidden(self.as(gtk.Accessible), true);
+        return self;
+    }
+
+    /// Unlink it and drop the presenter's reference.
+    fn release(self: *Self) void {
+        const p = self.private();
+        p.surface = null;
+        p.first_child = null;
+        p.next = null;
+        self.as(gtk.Accessible).setAccessibleParent(null, null);
+        self.unref();
+    }
+
+    fn update(
+        self: *Self,
+        node: *const osc508.Node,
+        label: ?[]const u8,
+        description: ?[]const u8,
+        text: []const u8,
+    ) void {
+        const alloc = Application.default().allocator();
+        const acc = self.as(gtk.Accessible);
+        const p = self.private();
+
+        // Properties.
+        setString(acc, .label, label);
+        setString(acc, .description, description);
+        setString(acc, .placeholder, node.placeholder);
+        setBool(acc, .multi_line, node.multiline);
+        setBool(acc, .multi_selectable, node.multiselectable);
+        setBool(acc, .read_only, node.readonly);
+        setBool(acc, .required, node.required);
+        if (node.level) |v| setInt(acc, .level, toInt(v)) else acc.resetProperty(.level);
+        setDouble(acc, .value_now, node.num);
+        setDouble(acc, .value_min, node.min);
+        setDouble(acc, .value_max, node.max);
+        if (node.num != null and !isTextField(node))
+            setString(acc, .value_text, node.value)
+        else
+            acc.resetProperty(.value_text);
+
+        // States.
+        if (node.checked) |c| setTristateState(acc, .checked, switch (c) {
+            .false => .false,
+            .true => .true,
+            .mixed => .mixed,
+        }) else acc.resetState(.checked);
+        if (node.pressed) |v| setTristateState(acc, .pressed, if (v) .true else .false) else acc.resetState(.pressed);
+        setBoolStateOpt(acc, .selected, node.selected);
+        setBoolStateOpt(acc, .expanded, node.expanded);
+        setBoolState(acc, .disabled, node.disabled);
+        setBoolState(acc, .busy, node.busy);
+        if (node.invalid) setEnumState(acc, .invalid, 1) else acc.resetState(.invalid);
+
+        // Relations.
+        setIntRelation(acc, .pos_in_set, node.pos);
+        setIntRelation(acc, .set_size, node.size);
+        setIntRelation(acc, .row_count, node.rows);
+        setIntRelation(acc, .col_count, node.cols);
+        setIntRelation(acc, .row_index, node.row);
+        setIntRelation(acc, .col_index, node.col);
+
+        // Text.
+        const text_changed = !std.mem.eql(u8, text, p.text);
+        if (text_changed) {
+            if (alloc.dupeSentinel(u8, text, 0)) |owned| {
+                if (p.text.len > 0) alloc.free(p.text);
+                p.text = owned;
+            } else |_| {}
+        }
+        const count: c_uint = @intCast(unicode.utf8.cpCount(p.text));
+        // The value, which `sel` counts in, comes last in the text.
+        const start = count -| @as(c_uint, @intCast(unicode.utf8.cpCount(node.value orelse "")));
+        const sel: ?[2]c_uint = if (node.sel) |s| .{ @min(start +| s.anchor, count), @min(start +| s.focus, count) } else null;
+        const caret = if (sel) |s| s[1] else count;
+        const caret_changed = caret != p.caret;
+        p.caret = caret;
+        p.sel = sel;
+        if (isTextField(node)) {
+            const at = self.as(gtk.AccessibleText);
+            if (text_changed) at.updateContents(.insert, 0, count);
+            if (caret_changed) at.updateCaretPosition();
+        }
+    }
+
+    fn finalize(self: *Self) callconv(.c) void {
+        const alloc = Application.default().allocator();
+        const p = self.private();
+        if (p.at_context) |ctx| ctx.as(gobject.Object).unref();
+        p.at_context = null;
+        if (p.text.len > 0) alloc.free(p.text);
+        gobject.Object.virtual_methods.finalize.call(Class.parent, self.as(Parent));
+    }
+
+    //-----------------------------------------------------------
+    // GtkAccessible
+
+    fn initAccessible(iface: *gtk.AccessibleInterface) callconv(.c) void {
+        iface.f_get_at_context = &getAtContext;
+        iface.f_get_platform_state = &getPlatformState;
+        iface.f_get_accessible_parent = &getAccessibleParent;
+        iface.f_get_first_accessible_child = &getFirstAccessibleChild;
+        iface.f_get_next_accessible_sibling = &getNextAccessibleSibling;
+        iface.f_get_bounds = &getBounds;
+    }
+
+    fn fromAccessible(acc: *gtk.Accessible) ?*Self {
+        return gobject.ext.cast(Self, acc);
+    }
+
+    fn getAtContext(acc: *gtk.Accessible) callconv(.c) ?*gtk.ATContext {
+        const self = fromAccessible(acc) orelse return null;
+        const p = self.private();
+        if (p.at_context == null) {
+            const display = if (p.surface) |s| s.as(gtk.Widget).getDisplay() else return null;
+            p.at_context = gtk.ATContext.create(p.role, acc, display);
+        }
+        const ctx = p.at_context orelse return null;
+        return @ptrCast(ctx.as(gobject.Object).ref());
+    }
+
+    fn getPlatformState(acc: *gtk.Accessible, state: gtk.AccessiblePlatformState) callconv(.c) c_int {
+        const self = fromAccessible(acc) orelse return 0;
+        const p = self.private();
+        return switch (state) {
+            .focusable => @intFromBool(p.focusable),
+            .focused => @intFromBool(p.focused),
+            else => 0,
+        };
+    }
+
+    fn getAccessibleParent(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        const self = fromAccessible(acc) orelse return null;
+        const p = self.private();
+        const surface = p.surface orelse return null;
+        const parent: *gtk.Accessible = if (p.parent_id) |pid|
+            if (surface.semanticTree().nodes.get(pid)) |n| n.as(gtk.Accessible) else return null
+        else
+            surface.as(gtk.Accessible);
+        return @ptrCast(parent.as(gobject.Object).ref());
+    }
+
+    fn getFirstAccessibleChild(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        const self = fromAccessible(acc) orelse return null;
+        const child = self.private().first_child orelse return null;
+        return @ptrCast(child.as(gobject.Object).ref());
+    }
+
+    fn getNextAccessibleSibling(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        const self = fromAccessible(acc) orelse return null;
+        const next = self.private().next orelse return null;
+        return @ptrCast(next.as(gobject.Object).ref());
+    }
+
+    fn getBounds(acc: *gtk.Accessible, x: *c_int, y: *c_int, w: *c_int, h: *c_int) callconv(.c) c_int {
+        const self = fromAccessible(acc) orelse return 0;
+        const b = self.private().bounds;
+        x.* = b[0];
+        y.* = b[1];
+        w.* = b[2];
+        h.* = b[3];
+        return 1;
+    }
+
+    //-----------------------------------------------------------
+    // GtkAccessibleText, for the text of text fields
+
+    fn initAccessibleText(iface: *gtk.AccessibleTextInterface) callconv(.c) void {
+        iface.f_get_contents = &getContents;
+        iface.f_get_contents_at = &getContentsAt;
+        iface.f_get_caret_position = &getCaretPosition;
+        iface.f_get_selection = &getSelection;
+    }
+
+    fn textOfAccessible(at: *gtk.AccessibleText) ?*Private {
+        const self = gobject.ext.cast(Self, at) orelse return null;
+        return self.private();
+    }
+
+    fn bytes(slice: []const u8) *glib.Bytes {
+        const alloc = Application.default().allocator();
+        const buf = alloc.dupeSentinel(u8, slice, 0) catch return glib.Bytes.new("", 1);
+        defer alloc.free(buf);
+        return glib.Bytes.new(buf.ptr, slice.len + 1);
+    }
+
+    fn getContents(at: *gtk.AccessibleText, start: c_uint, end: c_uint) callconv(.c) *glib.Bytes {
+        const p = textOfAccessible(at) orelse return bytes("");
+        const a = unicode.utf8.cpToByte(p.text, start);
+        const b = unicode.utf8.cpToByte(p.text, end);
+        if (a >= b) return bytes("");
+        return bytes(p.text[a..b]);
+    }
+
+    /// Fields hold a line or a few, so every granularity gives the
+    /// whole text, which is what Orca reads for a field anyway.
+    fn getContentsAt(
+        at: *gtk.AccessibleText,
+        offset: c_uint,
+        granularity: gtk.AccessibleTextGranularity,
+        out_start: *c_uint,
+        out_end: *c_uint,
+    ) callconv(.c) *glib.Bytes {
+        const p = textOfAccessible(at) orelse {
+            out_start.* = 0;
+            out_end.* = 0;
+            return bytes("");
+        };
+        const count: c_uint = @intCast(unicode.utf8.cpCount(p.text));
+        if (granularity == .character) {
+            const o = @min(offset, count);
+            out_start.* = o;
+            out_end.* = @min(o + 1, count);
+            return bytes(p.text[unicode.utf8.cpToByte(p.text, o)..unicode.utf8.cpToByte(p.text, out_end.*)]);
+        }
+        out_start.* = 0;
+        out_end.* = count;
+        return bytes(p.text);
+    }
+
+    fn getCaretPosition(at: *gtk.AccessibleText) callconv(.c) c_uint {
+        const p = textOfAccessible(at) orelse return 0;
+        return p.caret;
+    }
+
+    fn getSelection(at: *gtk.AccessibleText, n_ranges: *usize, out: ?*[*]gtk.AccessibleTextRange) callconv(.c) c_int {
+        n_ranges.* = 0;
+        const ranges = out orelse return 0;
+        const p = textOfAccessible(at) orelse return 0;
+        const sel = p.sel orelse return 0;
+        if (sel[0] == sel[1]) return 0;
+        const range: [*]gtk.AccessibleTextRange = @ptrCast(@alignCast(glib.malloc(@sizeOf(gtk.AccessibleTextRange)) orelse return 0));
+        range[0] = .{ .f_start = @min(sel[0], sel[1]), .f_length = @max(sel[0], sel[1]) - @min(sel[0], sel[1]) };
+        n_ranges.* = 1;
+        ranges.* = range;
+        return 1;
+    }
+
+    const C = Common(Self, Private);
+    pub const as = C.as;
+    pub const ref = C.ref;
+    pub const unref = C.unref;
+    const private = C.private;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        var parent: *Parent.Class = undefined;
+        pub const Instance = Self;
+
+        fn init(class: *Class) callconv(.c) void {
+            gobject.Object.virtual_methods.finalize.implement(class, &finalize);
+            gobject.ext.registerProperties(class, &.{
+                properties.@"accessible-role".impl,
+            });
+        }
+
+        pub const as = C.Class.as;
+    };
+};
+
+//---------------------------------------------------------------
+// Attribute helpers
+
+fn setString(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, text: ?[]const u8) void {
+    const t = text orelse return acc.resetProperty(prop);
+    const alloc = Application.default().allocator();
+    const z = alloc.dupeSentinel(u8, t, 0) catch return;
+    defer alloc.free(z);
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleProperty.initValue(prop, &value);
+    defer value.unset();
+    value.setString(z);
+    var props = [_]gtk.AccessibleProperty{prop};
+    acc.updatePropertyValue(1, &props, @ptrCast(&value));
+}
+
+fn setBool(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, v: bool) void {
+    if (!v) return acc.resetProperty(prop);
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleProperty.initValue(prop, &value);
+    defer value.unset();
+    value.setBoolean(1);
+    var props = [_]gtk.AccessibleProperty{prop};
+    acc.updatePropertyValue(1, &props, @ptrCast(&value));
+}
+
+fn setInt(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, v: c_int) void {
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleProperty.initValue(prop, &value);
+    defer value.unset();
+    value.setInt(v);
+    var props = [_]gtk.AccessibleProperty{prop};
+    acc.updatePropertyValue(1, &props, @ptrCast(&value));
+}
+
+/// GTK's numbers are signed, and programs can send any that isn't.
+fn toInt(v: u32) c_int {
+    return std.math.lossyCast(c_int, v);
+}
+
+fn setDouble(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, v: ?f64) void {
+    const d = v orelse return acc.resetProperty(prop);
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleProperty.initValue(prop, &value);
+    defer value.unset();
+    value.setDouble(d);
+    var props = [_]gtk.AccessibleProperty{prop};
+    acc.updatePropertyValue(1, &props, @ptrCast(&value));
+}
+
+fn setBoolState(acc: *gtk.Accessible, state: gtk.AccessibleState, v: bool) void {
+    if (!v) return acc.resetState(state);
+    setBoolStateOpt(acc, state, true);
+}
+
+fn setBoolStateOpt(acc: *gtk.Accessible, state: gtk.AccessibleState, v: ?bool) void {
+    const b = v orelse return acc.resetState(state);
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleState.initValue(state, &value);
+    defer value.unset();
+    // States that may also be undefined, like selected, hold an int.
+    if (value.f_g_type == gobject.ext.types.int) value.setInt(@intFromBool(b)) else value.setBoolean(@intFromBool(b));
+    var states = [_]gtk.AccessibleState{state};
+    acc.updateStateValue(1, &states, @ptrCast(&value));
+}
+
+fn setTristateState(acc: *gtk.Accessible, state: gtk.AccessibleState, v: gtk.AccessibleTristate) void {
+    setEnumState(acc, state, @backingInt(v));
+}
+
+/// GTK reads an enum passed as a GValue as an int, which fails and gives 0
+/// (seen in 4.24), so these are passed as arguments.
+fn setEnumState(acc: *gtk.Accessible, state: gtk.AccessibleState, v: c_int) void {
+    acc.updateState(state, v, @as(c_int, -1));
+}
+
+fn setIntRelation(acc: *gtk.Accessible, rel: gtk.AccessibleRelation, v: ?u32) void {
+    const n = v orelse return acc.resetRelation(rel);
+    var value = std.mem.zeroes(gobject.Value);
+    gtk.AccessibleRelation.initValue(rel, &value);
+    defer value.unset();
+    value.setInt(toInt(n));
+    var rels = [_]gtk.AccessibleRelation{rel};
+    acc.updateRelationValue(1, &rels, @ptrCast(&value));
+}
+
+//---------------------------------------------------------------
+// Tests
+
+const testing = std.testing;
+
+/// What `refresh` makes of a tree before it touches GTK.
+const TestTree = struct {
+    by_id: Nodes = .empty,
+    parent_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    shown: Ids = .empty,
+
+    fn init(alloc: Allocator, nodes: []const osc508.Node) !TestTree {
+        var self: TestTree = .{};
+        for (nodes) |*node| {
+            try self.by_id.put(alloc, node.id, node);
+            for (node.children) |child| try self.parent_of.put(alloc, child, node.id);
+            if (!node.hidden) try self.shown.put(alloc, node.id, {});
+        }
+        return self;
+    }
+};
+
+fn testSnapshot(nodes: []const osc508.Node, focus: u32, region: ?osc508.Region) Snapshot {
+    return .{
+        .tree = .{
+            .name = "t",
+            .seq = 1,
+            .root = 1,
+            .focus = focus,
+            .presentation = .replace,
+            .region = region,
+            .nodes = nodes,
+        },
+        .accepts = .{},
+        .grid = .{ .x = 4, .y = 8, .cell_width = 10, .cell_height = 20, .cursor_row = 5 },
+    };
+}
+
+test "numbers too big for GTK are clamped" {
+    try testing.expectEqual(3, toInt(3));
+    try testing.expectEqual(std.math.maxInt(c_int), toInt(std.math.maxInt(u32)));
+}
+
+test "bounds become pixels inside the surface" {
+    const whole: Rect = .{ .w = 800, .h = 600 };
+    const max = std.math.maxInt(i32);
+    const min = std.math.minInt(i32);
+
+    var s = testSnapshot(&.{}, 1, null);
+    const cells: Cells = .init(&s, 2, whole);
+    try testing.expectEqual(Rect{ .x = 7, .y = 14, .w = 15, .h = 20 }, cells.rect(.{ 1, 1, 3, 2 }));
+    try testing.expectEqual(whole, cells.rect(.{ -1, -1, max, max }));
+    try testing.expectEqual(Rect{}, cells.rect(.{ min, min, max, max }));
+    try testing.expectEqual(Rect{ .x = 800, .y = 600 }, cells.rect(.{ max, max, max, max }));
+    try testing.expectEqual(Rect{ .x = 2, .y = 4 }, cells.rect(.{ 0, 0, min, -1 }));
+
+    // An inline program's rows count from the top of its region.
+    s = testSnapshot(&.{}, 1, .{ .rows = 3 });
+    try testing.expectEqual(8 + 3 * 20, Cells.init(&s, 1, whole).rect(.{ 0, 0, 1, 1 }).y);
+}
+
+test "a node without bounds covers its children" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "group", .children = &.{ 2, 5 } },
+        .{ .id = 2, .role = "list", .children = &.{ 3, 4 } },
+        .{ .id = 3, .role = "option", .bounds = .{ 0, 0, 5, 1 } },
+        .{ .id = 4, .role = "option", .bounds = .{ 0, 2, 9, 1 } },
+        .{ .id = 5, .role = "status" },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    const s = testSnapshot(&nodes, 1, null);
+    const whole: Rect = .{ .w = 800, .h = 600 };
+    var frames: std.AutoHashMapUnmanaged(u32, Rect) = .empty;
+    _ = try Cells.init(&s, 1, whole).frameOf(alloc, 1, &tree.by_id, &tree.shown, &frames);
+    const list: Rect = .{ .x = 4, .y = 8, .w = 90, .h = 60 };
+    try testing.expectEqual(list, frames.get(2).?);
+    try testing.expectEqual(list, frames.get(1).?);
+    try testing.expectEqual(whole, frames.get(5).?);
+}
+
+test "the focus is the current item, except from a text field" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "group", .children = &.{ 2, 3, 4, 5, 6, 7 } },
+        .{ .id = 2, .role = "listbox", .active = 4 },
+        .{ .id = 3, .role = "searchbox", .active = 4 },
+        .{ .id = 4, .role = "option" },
+        .{ .id = 5, .role = "button", .hidden = true },
+        .{ .id = 8, .role = "group", .children = &.{9} },
+        .{ .id = 9, .role = "button", .hidden = true },
+        .{ .id = 6, .role = "combobox", .active = 4 },
+        // An empty value can be left out, so the caret also makes it a field.
+        .{ .id = 7, .role = "combobox", .sel = .{ .anchor = 0, .focus = 0 }, .active = 4 },
+    };
+    const tree: TestTree = try .init(arena.allocator(), &nodes);
+    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, 1 }, .{ 9, 8 }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
+        const s = testSnapshot(&nodes, case[0].?, null);
+        try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.parent_of, &tree.shown));
+    }
+}
+
+test "live regions are news once they change" {
+    try testing.expect(!isNews(null, "3 items", true, .polite));
+    try testing.expect(isNews(null, "Failed", true, .assertive));
+    try testing.expect(isNews(null, "Saved", false, .polite));
+    try testing.expect(isNews("3 items", "2 items", false, .polite));
+    try testing.expect(!isNews("3 items", "3 items", false, .assertive));
+    try testing.expect(!isNews("3 items", "", false, .assertive));
+}
+
+test "roles, and the text of protected nodes" {
+    const button: osc508.Node = .{ .id = 1, .role = "button" };
+    const toggle: osc508.Node = .{ .id = 1, .role = "button", .pressed = false };
+    const unknown: osc508.Node = .{ .id = 1, .role = "hologram" };
+    try testing.expectEqual(.button, platformRole(&button));
+    try testing.expectEqual(.toggle_button, platformRole(&toggle));
+    try testing.expectEqual(.group, platformRole(&unknown));
+
+    const password: osc508.Node = .{ .id = 1, .role = "textbox", .value = "hunter2", .protected = true };
+    try testing.expectEqualStrings("", try platformText(testing.allocator, &password));
+    const none: Nodes = .empty;
+    try testing.expectEqual(null, try platformLabel(testing.allocator, &password, &none));
+}
+
+test "the text of a paragraph has its label" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const label: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello" };
+    const value: osc508.Node = .{ .id = 1, .role = "paragraph", .value = "world" };
+    const both: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello", .value = "world" };
+    const neither: osc508.Node = .{ .id = 1, .role = "paragraph" };
+    const secret: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello", .value = "world", .protected = true };
+    try testing.expectEqualStrings("Hello", try platformText(alloc, &label));
+    try testing.expectEqualStrings("world", try platformText(alloc, &value));
+    try testing.expectEqualStrings("Hello world", try platformText(alloc, &both));
+    try testing.expectEqualStrings("", try platformText(alloc, &neither));
+    try testing.expectEqualStrings("Hello", try platformText(alloc, &secret));
+
+    // Other nodes have a name for it.
+    const field: osc508.Node = .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" };
+    try testing.expectEqualStrings("Ada", try platformText(alloc, &field));
+}
+
+test "names and descriptions come from other nodes when there's no text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "dialog", .labelled_by = &.{ 2, 9, 3 }, .described_by = &.{4}, .children = &.{ 2, 3, 4, 5, 6 } },
+        .{ .id = 2, .role = "text", .value = "Basket" },
+        .{ .id = 3, .role = "text", .label = "Pick some", .value = "?" },
+        .{ .id = 4, .role = "text", .value = "At least one" },
+        .{ .id = 5, .role = "list", .label = "Fruit", .description = "Fresh", .labelled_by = &.{2}, .described_by = &.{4} },
+        .{ .id = 6, .role = "group", .labelled_by = &.{7} },
+        .{ .id = 7, .role = "textbox", .value = "hunter2", .protected = true },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    try testing.expectEqualStrings("Basket Pick some", (try platformLabel(alloc, &nodes[0], &tree.by_id)).?);
+    try testing.expectEqualStrings("At least one", (try platformDescription(alloc, &nodes[0], &tree.by_id)).?);
+    try testing.expectEqualStrings("Fruit", (try platformLabel(alloc, &nodes[4], &tree.by_id)).?);
+    try testing.expectEqualStrings("Fresh", (try platformDescription(alloc, &nodes[4], &tree.by_id)).?);
+    try testing.expectEqual(null, try platformLabel(alloc, &nodes[5], &tree.by_id));
+}

@@ -1041,6 +1041,7 @@ typedef enum {
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
   GHOSTTY_ACTION_SET_WINDOW_THEME,
+  GHOSTTY_ACTION_SEMANTIC_TREE_CHANGED,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1219,6 +1220,13 @@ GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t)
 GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
 GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
+GHOSTTY_API void ghostty_surface_set_semantic_tree_wanted(ghostty_surface_t, bool);
+GHOSTTY_API ghostty_string_s ghostty_surface_semantic_tree(ghostty_surface_t);
+GHOSTTY_API ghostty_string_s ghostty_surface_semantic_tree_announcements(ghostty_surface_t);
+GHOSTTY_API bool ghostty_surface_semantic_tree_action(ghostty_surface_t,
+                                                      uint32_t,
+                                                      const char*,
+                                                      uintptr_t);
 GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,
                                                      ghostty_color_scheme_e);
 GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,

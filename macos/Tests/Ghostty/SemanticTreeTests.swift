@@ -1,0 +1,521 @@
+import AppKit
+@testable import Ghostty
+import Testing
+
+@MainActor
+struct SemanticTreeTests {
+    /// Stands in for a program and for the platform.
+    final class Program {
+        var tree: String?
+        var announcements: String?
+        var accepts = #"{"numeric":true,"text":true}"#
+        var performed: [(UInt32, String)] = []
+        var posted: [(AnyObject, NSAccessibility.Notification)] = []
+        var announced: [String] = []
+        var isFocused = true
+
+        func json() -> Data? {
+            tree.map {
+                Data(#"{"tree":\#($0),"accepts":\#(accepts),"grid":{"x":4,"y":2,"cell_width":10,"cell_height":20,"cursor_row":9}}"#.utf8)
+            }
+        }
+    }
+
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 800, height: 600), styleMask: [], backing: .buffered, defer: true)
+    let program = Program()
+    let presenter: SemanticTreePresenter
+
+    init() {
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        let program = program
+        presenter = SemanticTreePresenter(view: view, source: .init(
+            tree: { program.json() },
+            announcements: { program.announcements.map { Data($0.utf8) } },
+            setWanted: { _ in },
+            perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
+            isFocused: { program.isFocused }
+        ))
+        presenter.later = { $1() }
+        presenter.post = { element, notification, info in
+            if let text = info?[.announcement] as? String { program.announced.append(text) }
+            program.posted.append((element as AnyObject, notification))
+        }
+    }
+
+    /// Every field is sent, as `Tree.jsonStringify` does.
+    func node(_ id: Int, _ role: String, _ fields: [String: Any] = [:]) -> [String: Any] {
+        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed",
+                      "num", "min", "max", "step", "pos", "size", "level", "rows", "cols", "row", "col", "live",
+                      "active", "sel", "bounds", "lang"]
+        let off = ["busy", "disabled", "hidden", "required", "invalid", "protected", "multiline",
+                   "multiselectable", "readonly"]
+        var all: [String: Any] = ["id": id, "role": role]
+        absent.forEach { all[$0] = NSNull() }
+        off.forEach { all[$0] = false }
+        ["children", "actions", "custom_actions", "labelled_by", "described_by", "controls"].forEach { all[$0] = [Any]() }
+        return all.merging(fields) { $1 }
+    }
+
+    func show(
+        _ nodes: [[String: Any]],
+        focus: Int = 1,
+        presentation: String = "replace",
+        region: Int? = nil,
+        cursor: Int? = nil
+    ) throws {
+        let tree: [String: Any] = [
+            "name": "prog", "seq": 1, "root": 1, "focus": focus, "presentation": presentation,
+            "region": region.map { rows in ["rows": rows].merging(cursor.map { ["cursor": $0] } ?? [:]) { $1 } } ?? NSNull(),
+            "nodes": nodes,
+        ]
+        program.tree = String(decoding: try JSONSerialization.data(withJSONObject: tree), as: UTF8.self)
+        program.posted = []
+        program.announced = []
+        presenter.refresh()
+    }
+
+    func element(_ id: UInt32) throws -> SemanticTreeElement {
+        try #require(presenter.element(id))
+    }
+
+    func posted(_ notification: NSAccessibility.Notification, on element: AnyObject) -> Bool {
+        program.posted.contains { $0.0 === element && $0.1 == notification }
+    }
+
+    @Test func rootNamesTheProgram() throws {
+        try show([node(1, "group", ["label": "Files", "children": [2]]), node(2, "button", ["label": "Run"])])
+        #expect(presenter.root?.accessibilityLabel() == "prog, Files")
+        #expect(presenter.root?.accessibilityParent() as? NSView === view)
+        #expect(try element(2).accessibilityLabel() == "Run")
+        #expect(try element(2).accessibilityRole() == .button)
+        #expect(try element(2).accessibilityParent() as? SemanticTreeElement === presenter.root)
+        #expect(presenter.replacesText)
+        try show([node(1, "group")], presentation: "supplement")
+        #expect(presenter.root?.accessibilityLabel() == "prog")
+        #expect(!presenter.replacesText)
+    }
+
+    @Test func elementsLastAsLongAsTheirNodes() throws {
+        try show([node(1, "listbox", ["children": [2, 3]]), node(2, "option", ["label": "a", "selected": true]), node(3, "option", ["label": "b", "selected": false])], focus: 2)
+        let (list, a, b) = (try element(1), try element(2), try element(3))
+        #expect(presenter.focused === a)
+        #expect(posted(.layoutChanged, on: view))
+
+        try show([node(1, "listbox", ["children": [2, 3]]), node(2, "option", ["label": "a", "selected": false]), node(3, "option", ["label": "b", "selected": true])], focus: 3)
+        #expect(try element(2) === a && element(3) === b)
+        #expect(presenter.focused === b)
+        #expect(posted(.selectedRowsChanged, on: list))
+        #expect(!posted(.layoutChanged, on: view))
+        #expect(list.accessibilitySelectedRows() as? [SemanticTreeElement] == [b])
+
+        // The id is now a different control.
+        try show([node(1, "listbox", ["children": [2]]), node(2, "button", ["label": "a"])])
+        #expect(try element(2) !== a)
+        #expect(posted(.uiElementDestroyed, on: a) && posted(.uiElementDestroyed, on: b))
+        #expect(posted(.layoutChanged, on: view))
+
+        program.tree = nil
+        program.posted = []
+        presenter.refresh()
+        #expect(presenter.root == nil && presenter.focused == nil && !presenter.replacesText)
+        #expect(posted(.uiElementDestroyed, on: list))
+    }
+
+    @Test func optionsSayTheirNameAndWhetherTheyAreChecked() throws {
+        try show([node(1, "listbox", ["children": [2, 3]]),
+                  node(2, "option", ["label": "Basil", "checked": false, "selected": true]), node(3, "option", ["label": "Thyme"])], focus: 2)
+        let (basil, thyme) = (try element(2), try element(3))
+        #expect(basil.accessibilityRole() == .checkBox && basil.accessibilityLabel() == "Basil")
+        #expect(basil.accessibilityValue() as? NSNumber == 0)
+        #expect(try element(1).accessibilitySelectedChildren() as? [SemanticTreeElement] == [basil])
+        #expect(thyme.accessibilityRole() == .staticText && thyme.accessibilityLabel() == nil)
+        #expect(thyme.accessibilityValue() as? String == "Thyme")
+
+        try show([node(1, "listbox", ["children": [2, 3]]),
+                  node(2, "option", ["label": "Basil", "checked": true, "selected": true]), node(3, "option", ["label": "Thyme"])], focus: 2)
+        #expect(try element(2) === basil)
+        #expect(basil.accessibilityValue() as? NSNumber == 1)
+        #expect(posted(.valueChanged, on: basil))
+    }
+
+    @Test func focusIsFollowedOnlyInTheSurfaceInUse() throws {
+        let items = [node(1, "listbox", ["children": [2, 3]]), node(2, "option"), node(3, "option")]
+        try show(items, focus: 2)
+        #expect(posted(.focusedUIElementChanged, on: try element(2)))
+        try show(items, focus: 2)
+        #expect(program.posted.isEmpty)
+        try show(items, focus: 3)
+        #expect(posted(.focusedUIElementChanged, on: try element(3)))
+        #expect(try element(3).isAccessibilityFocused() && !element(2).isAccessibilityFocused())
+        program.isFocused = false
+        try show(items, focus: 2)
+        #expect(program.posted.isEmpty)
+        #expect(try !element(2).isAccessibilityFocused())
+    }
+
+    @Test func liveRegionsAreAnnouncedWhenTheyChange() throws {
+        let nodes = { (count: String, alert: [[String: Any]]) in
+            [self.node(1, "group", ["children": [2] + alert.map { $0["id"]! }]), self.node(2, "status", ["label": count])] + alert
+        }
+        try show(nodes("1 result", []))
+        #expect(program.announced == [])
+        try show(nodes("2 results", []))
+        #expect(program.announced == ["2 results"])
+        try show(nodes("2 results", [node(3, "alert", ["children": [4]]), node(4, "text", ["label": "Failed"])]))
+        #expect(program.announced == ["Failed"])
+        program.announcements = #"[{"text":"Saved","assertive":false}]"#
+        try show(nodes("2 results", []))
+        #expect(program.announced == ["Saved"])
+        program.isFocused = false
+        try show(nodes("3 results", []))
+        #expect(program.announced == [])
+    }
+
+    @Test func countsWaitForATickedItem() throws {
+        var waiting: [() -> Void] = []
+        presenter.later = { waiting.append($1) }
+        defer { presenter.later = { $1() } }
+        func show(_ basil: Bool, _ thyme: Bool, _ text: String, focus: Int = 2, role: String = "status") throws {
+            waiting = []
+            try self.show([node(1, "listbox", ["children": [2, 3, 4]]), node(2, "option", ["label": "Basil", "checked": basil]),
+                           node(3, "option", ["label": "Thyme", "checked": thyme]), node(4, role, ["label": text])], focus: focus)
+        }
+        try show(false, false, "0 packed")
+        try show(true, false, "1 packed")
+        #expect(program.announced == [] && waiting.count == 1)
+        waiting.forEach { $0() }
+        #expect(program.announced == ["1 packed"])
+        // Nothing else waits: a count by itself, another item's state, or a move.
+        try show(true, false, "one packed")
+        #expect(program.announced == ["one packed"])
+        try show(true, true, "2 packed")
+        #expect(program.announced == ["2 packed"])
+        try show(true, true, "both packed", focus: 3)
+        #expect(program.announced == ["both packed"])
+        // An old count isn't said, and an alert doesn't wait.
+        try show(true, false, "1 packed", focus: 3)
+        let old = waiting
+        try show(true, true, "2 packed", focus: 3)
+        old.forEach { $0() }
+        #expect(program.announced == [])
+        try show(true, true, "Full", focus: 3, role: "alert")
+        try show(true, false, "Not full", focus: 3, role: "alert")
+        #expect(program.announced == ["Not full"])
+    }
+
+    @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {
+        let nodes = [
+            node(1, "group", ["children": [2, 3]]),
+            node(2, "listbox", ["label": "Files", "children": [4, 5]]), node(3, "listbox", ["label": "Branches", "children": [6]]),
+            node(4, "option", ["label": "a.txt"]), node(5, "option", ["label": "b.txt"]), node(6, "option", ["label": "main"])]
+        try show(nodes, focus: 4)
+        #expect(program.announced == ["Files"])
+        try show(nodes, focus: 5)
+        #expect(program.announced == [])
+        try show(nodes, focus: 6)
+        #expect(program.announced == ["Branches"])
+        // The list itself says its name.
+        try show(nodes, focus: 2)
+        #expect(program.announced == [])
+    }
+
+    @Test func aSearchSaysItsFirstResultWhenItOpens() throws {
+        func nodes(_ value: String, active: Int) -> [[String: Any]] {
+            [node(1, "group", ["children": [2, 3]]), node(2, "combobox", ["label": "Search", "value": value, "active": active, "controls": [3]]),
+             node(3, "listbox", ["label": "Results", "children": [4, 5]]),
+             node(4, "option", ["label": "one", "pos": 1, "size": 2]), node(5, "option", ["label": "two", "pos": 2, "size": 2])]
+        }
+        try show(nodes("", active: 4), focus: 2)
+        #expect(program.announced == ["one, 1 of 2"])
+        try show(nodes("t", active: 5), focus: 2)
+        #expect(program.announced == [])
+        // The results can come after the field.
+        try show(nodes("", active: 9), focus: 2)
+        try show(nodes("", active: 4), focus: 2)
+        #expect(program.announced == ["one, 1 of 2"])
+        try show(nodes("t", active: 5), focus: 2)
+        try show(nodes("t", active: 5), focus: 5)
+        #expect(program.announced == ["Results"])
+        // Typing takes the focus back, and is echoed.
+        try show(nodes("tw", active: 5), focus: 2)
+        #expect(program.announced == [])
+    }
+
+    @Test func openFoldersSayWhatIsInThem() throws {
+        try show([
+            node(1, "tree", ["children": [2, 3, 4, 5, 6]]),
+            node(2, "treeitem", ["label": "src", "level": 1, "expanded": true]), node(3, "treeitem", ["label": "a", "level": 2, "expanded": true]),
+            node(4, "treeitem", ["label": "b", "level": 3]), node(5, "treeitem", ["label": "c", "level": 2]), node(6, "treeitem", ["label": "d", "level": 1])])
+        func rows(_ id: UInt32) throws -> [UInt32]? {
+            (try element(id).accessibilityDisclosedRows() as? [SemanticTreeElement])?.map(\.node.id)
+        }
+        #expect(try rows(2) == [3, 5])
+        #expect(try rows(3) == [4])
+        #expect(try rows(6) == [])
+        #expect(try element(5).accessibilityDisclosedByRow() as? SemanticTreeElement === element(2))
+        #expect(try element(6).accessibilityDisclosedByRow() == nil)
+    }
+
+    @Test func dialogsAreIntroducedOnceWhenTheFocusMovesIn() throws {
+        let nodes = { (role: String, fields: [String: Any]) in
+            [self.node(1, "group", ["children": [2, 3]]), self.node(2, "button", ["label": "Delete"]),
+             self.node(3, role, ["children": [4, 5, 6]].merging(fields) { $1 }), self.node(4, "text", ["label": "Three files"]),
+             self.node(5, "button", ["label": "Cancel"]), self.node(6, "dialog", ["label": "More", "children": [7]]), self.node(7, "button", ["label": "Help"])]
+        }
+        let named: [String: Any] = ["label": "Really", "description": "No way back"]
+        try show(nodes("alertdialog", named), focus: 2)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == ["Really, No way back, dialog"])
+        // Not while the focus is in it, also when it comes back from an inner one.
+        try show(nodes("alertdialog", named), focus: 4)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 7)
+        #expect(program.announced == ["More, dialog"])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == [])
+        // Again once it has been left.
+        try show(nodes("alertdialog", named), focus: 2)
+        #expect(program.announced == [])
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == ["Really, No way back, dialog"])
+        // Only an alert's description, and other nodes can give the texts.
+        try show(nodes("dialog", named), focus: 2)
+        try show(nodes("dialog", named), focus: 5)
+        #expect(program.announced == ["Really, dialog"])
+        try show(nodes("alertdialog", ["labelled_by": [2], "described_by": [4]]), focus: 2)
+        try show(nodes("alertdialog", ["labelled_by": [2], "described_by": [4]]), focus: 5)
+        #expect(program.announced == ["Delete, Three files, dialog"])
+        // The platform reads the dialog when it has the focus itself.
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 3)
+        #expect(program.announced == [])
+        program.isFocused = false
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(program.announced == [])
+        // Not if the focus has already left by the time it would be said.
+        program.isFocused = true
+        var waiting: [() -> Void] = []
+        presenter.later = { waiting.append($1) }
+        try show(nodes("alertdialog", named), focus: 2)
+        try show(nodes("alertdialog", named), focus: 5)
+        #expect(waiting.count == 1 && program.announced == [])
+        try show(nodes("alertdialog", named), focus: 2)
+        waiting.forEach { $0() }
+        #expect(program.announced == [])
+    }
+
+    @Test func newNamesAreSaidWhereTheUserIs() throws {
+        var time = 100.0, keyAt = 0.0
+        var waiting: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { waiting.append((time + $0, $1)) }
+        /// Lets time pass, and returns what was said.
+        func wait(_ seconds: Double) -> [String] {
+            program.announced = []
+            let end = time + seconds
+            while let next = waiting.indices.filter({ waiting[$0].at <= end }).min(by: { waiting[$0].at < waiting[$1].at }) {
+                let timer = waiting.remove(at: next)
+                time = timer.at
+                timer.run()
+            }
+            time = end
+            return program.announced
+        }
+        func button(_ label: String, _ fields: [String: Any] = [:], focus: Int = 2) throws {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, "button", ["label": label].merging(fields) { $1 }),
+                      node(3, "button", ["label": "Other"])], focus: focus)
+        }
+
+        try button("Pause")
+        #expect(wait(10) == [])
+        try button("Play")
+        #expect(program.announced == [])
+        #expect(wait(1) == ["Play"])
+        // Not again, and not when it's back before it would be said.
+        try button("Play", ["description": "Space"])
+        #expect(wait(10) == [])
+        try button("Pause", ["description": "Space"])
+        try button("Play", ["description": "Space"])
+        #expect(wait(10) == [])
+        // Nor where the user isn't, or when the focus moves there with it.
+        try button("Stop", focus: 3)
+        #expect(wait(10) == [])
+        try button("Start", focus: 2)
+        #expect(wait(10) == [])
+        try button("Stop", focus: 2)
+        try button("Stop", focus: 3)
+        #expect(wait(10) == [])
+
+        // A name that never settles is said now and then, with the last one said.
+        try button("0%")
+        _ = wait(10)
+        var said: [String] = []
+        for i in 1...100 {
+            try button("\(i)%")
+            said += wait(0.1)
+        }
+        said += wait(10)
+        #expect(said.count == 3 && said.last == "100%")
+        // Keys make it quicker, also for one that's already waiting.
+        try button("a")
+        #expect(wait(1) == ["a"])
+        try button("b")
+        #expect(wait(1) == [])
+        keyAt = time
+        try button("c")
+        #expect(wait(0.2) == ["c"])
+        #expect(wait(10) == [])
+
+        // A row that has another item in it, focused or current.
+        func rows(_ field: String, _ label: String, _ pos: Int) throws {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, field, ["label": "Find", "controls": [3], "active": 4]),
+                      node(3, "listbox", ["children": [4]]), node(4, "option", ["label": label, "pos": pos, "size": 9])], focus: 2)
+        }
+        for field in ["searchbox", "listbox"] {
+            try rows(field, "cedar", 3)
+            _ = wait(10)
+            try rows(field, "dune", 4)
+            #expect(wait(1) == ["dune, 4 of 9"])
+            _ = wait(10)
+        }
+
+        // Live regions already say it.
+        try button("Low", ["live": "polite"])
+        _ = wait(10)
+        try button("High", ["live": "polite"])
+        #expect(program.announced == ["High"])
+        #expect(wait(10) == [])
+    }
+
+    @Test func hiddenNodesAreLeftOut() throws {
+        try show([node(1, "group", ["children": [2, 3]]), node(2, "text", ["label": "a", "hidden": true]), node(3, "text", ["label": "b"])])
+        #expect(presenter.root?.accessibilityChildren() as? [SemanticTreeElement] == [try element(3)])
+    }
+
+    @Test func nothingInAHiddenNodeIsPresented() throws {
+        let nodes = { (hidden: Bool, count: String) in
+            [self.node(1, "group", ["children": [2, 5]]), self.node(2, "group", ["children": [3, 4], "hidden": hidden]),
+             self.node(3, "button"), self.node(4, "status", ["label": count]), self.node(5, "listbox", ["active": 3])]
+        }
+        // An active item that's hidden is ignored.
+        try show(nodes(true, "1 result"), focus: 5)
+        #expect(presenter.focused === (try element(5)))
+        // A live region is quiet.
+        try show(nodes(true, "2 results"), focus: 5)
+        #expect(program.announced == [])
+        // The focus goes to what's around it.
+        try show(nodes(true, "2 results"), focus: 3)
+        #expect(presenter.focused === (try element(1)))
+        #expect(posted(.focusedUIElementChanged, on: try element(1)))
+        // Until it's shown.
+        try show(nodes(false, "2 results"), focus: 3)
+        #expect(presenter.focused === (try element(3)))
+        #expect(posted(.focusedUIElementChanged, on: try element(3)) && posted(.layoutChanged, on: view))
+        #expect(program.announced == ["2 results"])
+        try show(nodes(false, "2 results"), focus: 5)
+        #expect(presenter.focused === (try element(3)))
+    }
+
+    @Test func onlyAcceptedActionsAreOffered() throws {
+        let nodes = [node(1, "button", ["actions": ["click", "focus", "set_value"], "custom_actions": [["id": 7, "label": "Stage"]]])]
+        try show(nodes)
+        let button = try element(1)
+        #expect(button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformPress)))
+        #expect(!button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformIncrement)))
+        #expect(button.accessibilityPerformPress())
+        #expect(!button.accessibilityPerformIncrement())
+        let custom = try #require(button.accessibilityCustomActions()?.first)
+        #expect(custom.name == "Stage" && custom.handler?() == true)
+        // VoiceOver's cursor landing on a node isn't an action.
+        button.setAccessibilityFocused(true)
+        #expect(program.performed.map(\.0) == [1, 1])
+        #expect(program.performed[0].1 == #"{"do":"click"}"#)
+        #expect(program.performed[1].1.contains(#""id":7"#))
+
+        program.accepts = #"{"numeric":false,"text":false}"#
+        try show(nodes)
+        #expect(!button.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityPerformPress)))
+        #expect(!button.accessibilityPerformPress() && button.accessibilityCustomActions() == nil)
+    }
+
+    @Test func textOffsetsAreConverted() throws {
+        try show([node(1, "textbox", ["multiline": true, "value": "a👻b\ncd", "sel": ["anchor": 5, "focus": 2], "actions": ["set_selection"]])])
+        let field = try element(1)
+        #expect(field.accessibilityRole() == .textArea)
+        #expect(field.accessibilitySelectedTextRange() == NSRange(location: 3, length: 3))
+        #expect(field.accessibilitySelectedText() == "b\nc")
+        #expect(field.accessibilityLine(for: 4) == 0 && field.accessibilityLine(for: 5) == 1)
+        #expect(field.accessibilityRange(forLine: 1) == NSRange(location: 5, length: 2))
+        field.setAccessibilitySelectedTextRange(NSRange(location: 3, length: 2))
+        let json = try JSONSerialization.jsonObject(with: Data(program.performed[0].1.utf8)) as? [String: Any]
+        #expect(json?["data"] as? [String: Int] == ["anchor": 2, "focus": 4])
+    }
+
+    @Test func passwordsAreNotRead() throws {
+        try show([node(1, "textbox", ["protected": true, "value": "hunter2"])])
+        #expect(try element(1).accessibilitySubrole() == .secureTextField)
+        #expect(try element(1).accessibilityValue() as? String == "")
+    }
+
+    @Test func boundsBecomeFrames() throws {
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])])
+        let scale = view.convertToBacking(NSSize(width: 1, height: 1)).width
+        // 4 + 2 × 10 across and 2 + 1 × 20 down.
+        let expected = NSRect(x: 24 / scale, y: 600 - 42 / scale, width: 30 / scale, height: 20 / scale)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected))
+        // Three rows that end at row 9 start at row 7.
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])], region: 3)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected.offsetBy(dx: 0, dy: -140 / scale)))
+        // Three rows drawn down from the cursor's start at row 9.
+        try show([node(1, "button", ["bounds": [2, 1, 3, 1]])], region: 3, cursor: 0)
+        #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected.offsetBy(dx: 0, dy: -180 / scale)))
+    }
+
+    @Test func activeDescendantsTakeTheFocusExceptFromTextFields() throws {
+        let items = [node(2, "option"), node(3, "option")]
+        try show([node(1, "listbox", ["children": [2, 3], "active": 3])] + items)
+        #expect(presenter.focused === (try element(3)))
+        try show([node(1, "searchbox", ["children": [2, 3], "active": 3])] + items)
+        #expect(presenter.focused === (try element(1)))
+    }
+
+    @Test func textFieldsReportTheirActiveItemAsSelected() throws {
+        let list = node(4, "listbox", ["children": [2, 3]])
+        let items = [node(2, "option"), node(3, "option", ["selected": true]), list]
+        // An empty value can be left out, so the caret also makes it a field.
+        let fields: [(String, [String: Any])] = [
+            ("searchbox", [:]), ("combobox", ["value": ""]), ("combobox", ["sel": ["anchor": 0, "focus": 0]]),
+        ]
+        for (role, extra) in fields {
+            let field = extra.merging(["children": [4], "controls": [4], "active": 3]) { $1 }
+            try show([node(1, role, field)] + items)
+            #expect(presenter.focused === (try element(1)))
+            #expect(try element(1).accessibilitySelectedChildren() as? [SemanticTreeElement] == [try element(3)])
+            #expect(try element(1).accessibilityLinkedUIElements() as? [SemanticTreeElement] == [try element(4)])
+        }
+        try show([node(1, "searchbox", ["children": [4], "active": 9])] + items)
+        #expect(try element(1).accessibilitySelectedChildren()?.isEmpty == true)
+    }
+
+    @Test func everyRoleInTheSpecIsMapped() {
+        let roles = """
+        region heading text separator toolbar document log status alert timer image note code terminal \
+        button link checkbox radio radiogroup switch textbox searchbox combobox slider spinbutton progressbar meter \
+        scrollbar list listbox option menu menubar menuitem menuitemcheckbox menuitemradio tablist tab tree treeitem \
+        table grid row cell gridcell columnheader rowheader dialog alertdialog tooltip
+        """
+        for role in roles.split(separator: " ") {
+            let data = try? JSONSerialization.data(withJSONObject: node(1, String(role)))
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let decoded = data.flatMap { try? decoder.decode(Ghostty.SemanticTree.Node.self, from: $0) }
+            let (mapped, subrole) = decoded?.platformRole ?? (.group, nil)
+            #expect(mapped != .group || subrole != nil, "\(role)")
+        }
+    }
+}

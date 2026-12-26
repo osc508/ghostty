@@ -726,6 +726,9 @@ extension Ghostty {
             case GHOSTTY_ACTION_SELECTION_CHANGED:
                 selectionChanged(app, target: target)
 
+            case GHOSTTY_ACTION_SEMANTIC_TREE_CHANGED:
+                semanticTreeChanged(app, target: target)
+
             case GHOSTTY_ACTION_READONLY:
                 setReadonly(app, target: target, v: action.action.readonly)
 
@@ -1219,6 +1222,24 @@ extension Ghostty {
                     name: .ghosttySelectionDidChange,
                     object: surfaceView
                 )
+
+            default:
+                assertionFailure()
+            }
+        }
+
+        private static func semanticTreeChanged(
+            _ app: ghostty_app_t,
+            target: ghostty_target_s) {
+            switch target.tag {
+            case GHOSTTY_TARGET_APP:
+                Ghostty.logger.warning("semantic tree changed does nothing with an app target")
+                return
+
+            case GHOSTTY_TARGET_SURFACE:
+                guard let surface = target.target.surface else { return }
+                guard let surfaceView = self.surfaceView(from: surface) else { return }
+                surfaceView.semanticTree.changed()
 
             default:
                 assertionFailure()

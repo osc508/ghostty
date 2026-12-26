@@ -217,6 +217,7 @@ fn caret(self: *A11y) c_uint {
 /// The cached text, built first if needed.
 fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
     self.active = true;
+    surface.semanticTree().noteQuery(surface);
 
     // While events are sent, GTK reads the old text from the cache.
     if (self.emitting) return self.cache.text.items;
@@ -228,7 +229,7 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
         (self.check_source == null and !self.painted(surface)))
     {
         const core_surface = surface.core() orelse return null;
-        self.cached = buildSnapshot(core_surface, &self.cache);
+        self.cached = buildSnapshot(surface, core_surface, &self.cache);
         self.cache_stale = false;
         if (!self.cached) return null;
     }
@@ -237,10 +238,19 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
 }
 
 /// Build the snapshot under the renderer mutex. False on failure.
+///
+/// It's empty while the program describes its interface instead. The nodes
+/// have the text then, and having it here too would say everything twice.
 fn buildSnapshot(
+    surface: *Surface,
     core_surface: *CoreSurface,
     snap: *a11y.text.Snapshot,
 ) bool {
+    if (surface.semanticTree().replaces_text) {
+        snap.clear();
+        return true;
+    }
+
     const alloc = Application.default().allocator();
 
     core_surface.renderer_state.mutex.lockUncancelable(global.io());
@@ -264,7 +274,7 @@ fn notifyIfChanged(self: *A11y, surface: *Surface) void {
     if (!self.cached) return;
 
     const core_surface = surface.core() orelse return;
-    if (!buildSnapshot(core_surface, &self.scratch)) {
+    if (!buildSnapshot(surface, core_surface, &self.scratch)) {
         self.cache_stale = true;
         return;
     }
