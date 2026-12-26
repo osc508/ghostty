@@ -269,7 +269,12 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
             frame.h,
         };
         p.focusable = isFocusable(node);
-        obj.update(node, try platformLabel(tmp, node, &by_id), try platformDescription(tmp, node, &by_id));
+        obj.update(
+            node,
+            try platformLabel(tmp, node, &by_id),
+            try platformDescription(tmp, node, &by_id),
+            try platformText(tmp, node),
+        );
     }
 
     // The root comes ahead of the surface's own widget children.
@@ -658,10 +663,15 @@ fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Er
     return if (out.items.len > 0) out.items else null;
 }
 
-/// The text of the node, for text fields.
-fn platformText(node: *const osc508.Node) []const u8 {
-    if (node.protected) return "";
-    return node.value orelse "";
+/// The text of the node, for text fields and paragraphs. GTK gives
+/// paragraphs no name, so the label of one goes in its text.
+fn platformText(alloc: Allocator, node: *const osc508.Node) Allocator.Error![]const u8 {
+    const value = if (node.protected) "" else node.value orelse "";
+    if (platformRole(node) != .paragraph) return value;
+    const label = node.label orelse "";
+    if (label.len == 0) return value;
+    if (value.len == 0) return label;
+    return std.mem.concat(alloc, u8, &.{ label, " ", value });
 }
 
 fn setHidden(acc: *gtk.Accessible, hidden: bool) void {
@@ -750,7 +760,13 @@ pub const SemanticNode = extern struct {
         self.unref();
     }
 
-    fn update(self: *Self, node: *const osc508.Node, label: ?[]const u8, description: ?[]const u8) void {
+    fn update(
+        self: *Self,
+        node: *const osc508.Node,
+        label: ?[]const u8,
+        description: ?[]const u8,
+        text: []const u8,
+    ) void {
         const alloc = Application.default().allocator();
         const acc = self.as(gtk.Accessible);
         const p = self.private();
@@ -794,7 +810,6 @@ pub const SemanticNode = extern struct {
         setIntRelation(acc, .col_index, node.col);
 
         // Text.
-        const text = platformText(node);
         const text_changed = !std.mem.eql(u8, text, p.text);
         if (text_changed) {
             if (alloc.dupeSentinel(u8, text, 0)) |owned| {
@@ -803,7 +818,9 @@ pub const SemanticNode = extern struct {
             } else |_| {}
         }
         const count: c_uint = @intCast(unicode.utf8.cpCount(p.text));
-        const sel: ?[2]c_uint = if (node.sel) |s| .{ @min(s.anchor, count), @min(s.focus, count) } else null;
+        // The value, which `sel` counts in, comes last in the text.
+        const start = count -| @as(c_uint, @intCast(unicode.utf8.cpCount(node.value orelse "")));
+        const sel: ?[2]c_uint = if (node.sel) |s| .{ @min(start +| s.anchor, count), @min(start +| s.focus, count) } else null;
         const caret = if (sel) |s| s[1] else count;
         const caret_changed = caret != p.caret;
         p.caret = caret;
@@ -1199,9 +1216,29 @@ test "roles, and the text of protected nodes" {
     try testing.expectEqual(.group, platformRole(&unknown));
 
     const password: osc508.Node = .{ .id = 1, .role = "textbox", .value = "hunter2", .protected = true };
-    try testing.expectEqualStrings("", platformText(&password));
+    try testing.expectEqualStrings("", try platformText(testing.allocator, &password));
     const none: Nodes = .empty;
     try testing.expectEqual(null, try platformLabel(testing.allocator, &password, &none));
+}
+
+test "the text of a paragraph has its label" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const label: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello" };
+    const value: osc508.Node = .{ .id = 1, .role = "paragraph", .value = "world" };
+    const both: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello", .value = "world" };
+    const neither: osc508.Node = .{ .id = 1, .role = "paragraph" };
+    const secret: osc508.Node = .{ .id = 1, .role = "paragraph", .label = "Hello", .value = "world", .protected = true };
+    try testing.expectEqualStrings("Hello", try platformText(alloc, &label));
+    try testing.expectEqualStrings("world", try platformText(alloc, &value));
+    try testing.expectEqualStrings("Hello world", try platformText(alloc, &both));
+    try testing.expectEqualStrings("", try platformText(alloc, &neither));
+    try testing.expectEqualStrings("Hello", try platformText(alloc, &secret));
+
+    // Other nodes have a name for it.
+    const field: osc508.Node = .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" };
+    try testing.expectEqualStrings("Ada", try platformText(alloc, &field));
 }
 
 test "names and descriptions come from other nodes when there's no text" {
