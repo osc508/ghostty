@@ -205,6 +205,59 @@ struct SemanticTreeTests {
         #expect(program.announced == ["Not full"])
     }
 
+    @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {
+        let nodes = [
+            node(1, "group", ["children": [2, 3]]),
+            node(2, "listbox", ["label": "Files", "children": [4, 5]]), node(3, "listbox", ["label": "Branches", "children": [6]]),
+            node(4, "option", ["label": "a.txt"]), node(5, "option", ["label": "b.txt"]), node(6, "option", ["label": "main"])]
+        try show(nodes, focus: 4)
+        #expect(program.announced == ["Files"])
+        try show(nodes, focus: 5)
+        #expect(program.announced == [])
+        try show(nodes, focus: 6)
+        #expect(program.announced == ["Branches"])
+        // The list itself says its name.
+        try show(nodes, focus: 2)
+        #expect(program.announced == [])
+    }
+
+    @Test func aSearchSaysItsFirstResultWhenItOpens() throws {
+        func nodes(_ value: String, active: Int) -> [[String: Any]] {
+            [node(1, "group", ["children": [2, 3]]), node(2, "combobox", ["label": "Search", "value": value, "active": active, "controls": [3]]),
+             node(3, "listbox", ["label": "Results", "children": [4, 5]]),
+             node(4, "option", ["label": "one", "pos": 1, "size": 2]), node(5, "option", ["label": "two", "pos": 2, "size": 2])]
+        }
+        try show(nodes("", active: 4), focus: 2)
+        #expect(program.announced == ["one, 1 of 2"])
+        try show(nodes("t", active: 5), focus: 2)
+        #expect(program.announced == [])
+        // The results can come after the field.
+        try show(nodes("", active: 9), focus: 2)
+        try show(nodes("", active: 4), focus: 2)
+        #expect(program.announced == ["one, 1 of 2"])
+        try show(nodes("t", active: 5), focus: 2)
+        try show(nodes("t", active: 5), focus: 5)
+        #expect(program.announced == ["Results"])
+        // Typing takes the focus back, and is echoed.
+        try show(nodes("tw", active: 5), focus: 2)
+        #expect(program.announced == [])
+    }
+
+    @Test func openFoldersSayWhatIsInThem() throws {
+        try show([
+            node(1, "tree", ["children": [2, 3, 4, 5, 6]]),
+            node(2, "treeitem", ["label": "src", "level": 1, "expanded": true]), node(3, "treeitem", ["label": "a", "level": 2, "expanded": true]),
+            node(4, "treeitem", ["label": "b", "level": 3]), node(5, "treeitem", ["label": "c", "level": 2]), node(6, "treeitem", ["label": "d", "level": 1])])
+        func rows(_ id: UInt32) throws -> [UInt32]? {
+            (try element(id).accessibilityDisclosedRows() as? [SemanticTreeElement])?.map(\.node.id)
+        }
+        #expect(try rows(2) == [3, 5])
+        #expect(try rows(3) == [4])
+        #expect(try rows(6) == [])
+        #expect(try element(5).accessibilityDisclosedByRow() as? SemanticTreeElement === element(2))
+        #expect(try element(6).accessibilityDisclosedByRow() == nil)
+    }
+
     @Test func dialogsAreIntroducedOnceWhenTheFocusMovesIn() throws {
         let nodes = { (role: String, fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "button", ["label": "Delete"]),

@@ -142,6 +142,17 @@ extension Ghostty.SemanticTree.Node {
         role == "dialog" || role == "alertdialog"
     }
 
+    /// Whether users think of it as a part of the interface that they can be in,
+    /// so that its name helps when they get there.
+    var isPlace: Bool {
+        ["region", "group", "listbox", "list", "tree", "table", "grid", "menu", "toolbar", "radiogroup"].contains(role)
+    }
+
+    /// Whether it's one of a list, which the focus goes through with the arrow keys.
+    var isItem: Bool {
+        ["option", "treeitem", "row", "menuitem", "menuitemcheckbox", "menuitemradio"].contains(role)
+    }
+
     var liveness: Live {
         switch (live, role) {
         case ("off", _): return .off
@@ -214,7 +225,8 @@ extension Ghostty.SemanticTree.Node {
     }
 
     var platformLabel: String? {
-        value == nil && readsValue ? nil : label
+        if isMenuItem, let label, let description { return "\(label), \(description)" }
+        return value == nil && readsValue ? nil : label
     }
 
     /// The value as text, for roles that have one.
@@ -239,8 +251,9 @@ extension Ghostty.SemanticTree.Node {
         return platformText ?? (isTextField ? "" : nil)
     }
 
-    /// The description, with the position in lists that are only partly
-    /// there. The platform counts whole lists itself.
+    var isMenuItem: Bool { platformRole.0 == .menuItem }
+
+    /// The description and position, for announcements.
     var help: String? {
         var parts = [description].compactMap { $0 }
         if let pos, let size { parts.append("\(pos) of \(size)") }
@@ -473,6 +486,17 @@ class SemanticTreePresenter {
         return found
     }
 
+    /// The innermost named part of the interface that an element is in, such as a
+    /// panel or a list. The whole interface doesn't count.
+    private func place(around element: SemanticTreeElement?) -> SemanticTreeElement? {
+        var next = element
+        while let element = next, element.node.id != snapshot?.tree.root {
+            next = element.parentID.flatMap { elements[$0] }
+            if let next, next.node.id != snapshot?.tree.root, next.node.isPlace, !name(of: next.node).isEmpty { return next }
+        }
+        return nil
+    }
+
     private func texts(_ ids: [UInt32]) -> String {
         ids.compactMap { elements[$0]?.node }.map { text(of: $0) }.filter { !$0.isEmpty }.joined(separator: ", ")
     }
@@ -565,7 +589,7 @@ class SemanticTreePresenter {
         let oldElements = elements
         let oldShown = shown
         let oldFocus = focused
-        let oldDialogs = dialogs(around: oldFocus)
+        let oldWhereabouts = whereabouts()
         let oldItem = oldFocus.flatMap { activeItem(of: $0.node) }
         let oldNodes = elements.mapValues { $0.node }
         let oldText = liveText()
@@ -606,7 +630,7 @@ class SemanticTreePresenter {
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
         )
-        introduceDialog(oldDialogs: oldDialogs)
+        introduce(from: oldWhereabouts)
         announceRenames()
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
         announceChanges(from: old == nil ? nil : oldText, ticked: ticked)
@@ -672,18 +696,57 @@ class SemanticTreePresenter {
 
     // MARK: Announcements
 
-    /// Nothing says by itself that the focus is now in a dialog, only that it's
-    /// on one of its buttons. If the dialog has the focus itself, that says it.
-    private func introduceDialog(oldDialogs: [SemanticTreeElement]) {
-        guard let focus = focused, !focus.node.isDialog, let dialog = dialogs(around: focus).first,
-              !oldDialogs.contains(where: { $0 === dialog })
-        else { return }
+    /// Where the focus was before an update, and what it was called.
+    private struct Whereabouts {
+        let focus: SemanticTreeElement?
+        let item: SemanticTreeElement?
+        let dialogs: [SemanticTreeElement]
+        let place: SemanticTreeElement?
+        let placeName: String?
+    }
+
+    private func whereabouts() -> Whereabouts {
+        let focus = focused, place = place(around: focus)
+        return Whereabouts(
+            focus: focus, item: focus.flatMap { activeItem(of: $0.node) }, dialogs: dialogs(around: focus), place: place, placeName: place.map { name(of: $0.node) })
+    }
+
+    /// Nothing says by itself that the focus is now in a dialog or in another
+    /// panel, only that it's on one of its buttons or items. If the dialog has the
+    /// focus itself, that says it.
+    private func introduce(from old: Whereabouts) {
+        guard let focus = focused, !focus.node.isDialog else { return }
+        let moved = focus !== old.focus
+        let dialog = dialogs(around: focus).first
+        let place = place(around: focus)
+        var said: (() -> String?)?
+        if moved, let dialog, !old.dialogs.contains(where: { $0 === dialog }) {
+            said = { [weak self, weak dialog] in
+                guard let self, let dialog, dialogs(around: focused).first === dialog else { return nil }
+                return introduction(of: dialog.node)
+            }
+        } else if moved, let place, place !== old.place, name(of: place.node) != old.placeName {
+            said = { [weak self, weak place] in
+                guard let self, let place, self.place(around: focused) === place else { return nil }
+                return name(of: place.node)
+            }
+        }
+        // A search has its first result when it opens or soon after, and the
+        // focus is in the field. From an item, the focus goes back to the field
+        // when the user types, and then the item would talk over the echo.
+        let opens = !(old.focus?.node.isItem ?? false) && old.item == nil && activeItem(of: focus.node) != nil
+        guard said != nil || opens else { return }
         // VoiceOver cuts off an announcement when it starts on the element that
         // has the focus. One that comes once it has started waits its turn. After
         // 300 ms it sometimes says nothing.
-        later(0.15) { [weak self, weak dialog] in
-            guard let self, let dialog, dialogs(around: focused).first === dialog else { return }
-            announce(introduction(of: dialog.node), assertive: false)
+        later(0.15) { [weak self, weak focus] in
+            guard let self else { return }
+            var parts = [said?()]
+            if opens, let focus, focused === focus, let item = activeItem(of: focus.node) {
+                parts += [text(of: item.node), item.node.help]
+            }
+            let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            if !text.isEmpty { announce(text, assertive: false) }
         }
     }
 
