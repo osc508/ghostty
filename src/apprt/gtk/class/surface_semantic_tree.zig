@@ -41,6 +41,9 @@ focused: ?*SemanticNode = null,
 /// has the focus.
 focus_id: ?u32 = null,
 
+/// Whether that node was checked.
+focus_checked: @FieldType(osc508.Node, "checked") = null,
+
 /// The item a focused text field said was current, and a hash of what
 /// was said about it, so it's read again only when it changes.
 active_said: ?struct { id: u32, hash: u64 } = null,
@@ -56,9 +59,26 @@ wanted: bool = false,
 
 refresh_source: ?c_uint = null,
 
+/// The node that had the focus and went, which stays until `left_until`.
+left: ?*SemanticNode = null,
+left_until: i64 = 0,
+
+/// Until when only alerts are announced.
+quiet_until: i64 = 0,
+
+/// The tree is gone, and until when the last one stays.
+end: ?i64 = null,
+
+/// Looks again once something that was held back may be said.
+later_source: ?c_uint = null,
+later: i64 = 0,
+
 pub fn deinit(self: *Presenter, alloc: Allocator) void {
     if (self.refresh_source) |id| {
         if (glib.Source.remove(id) == 0) log.warn("unable to remove the refresh source", .{});
+    }
+    if (self.later_source) |id| {
+        if (glib.Source.remove(id) == 0) log.warn("unable to remove the timer", .{});
     }
     self.dropAll(alloc);
     self.nodes.deinit(alloc);
@@ -70,6 +90,8 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
     var it = self.nodes.valueIterator();
     while (it.next()) |node| node.*.release();
     self.nodes.clearRetainingCapacity();
+    if (self.left) |node| node.release();
+    self.left = null;
     self.clearLive(alloc);
     self.root = null;
     self.focused = null;
@@ -123,6 +145,25 @@ fn refreshCallback(ud: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
+/// Refreshes again at a time from `glib.getMonotonicTime`.
+fn refreshAt(self: *Presenter, surface: *Surface, time: i64) void {
+    if (self.later_source) |id| {
+        if (self.later <= time) return;
+        if (glib.Source.remove(id) == 0) log.warn("unable to remove the timer", .{});
+    }
+    self.later = time;
+    const wait = @divFloor(@max(time - glib.getMonotonicTime(), 0), 1000) + 1;
+    self.later_source = glib.timeoutAdd(@intCast(wait), laterCallback, surface);
+}
+
+fn laterCallback(ud: ?*anyopaque) callconv(.c) c_int {
+    const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
+    const self = surface.semanticTree();
+    self.later_source = null;
+    self.changed(surface);
+    return 0;
+}
+
 /// The surface gained or lost the keyboard focus. The node's focus is
 /// sent on the next pass of the main loop, after GTK's for the surface.
 pub fn focusChanged(self: *Presenter, surface: *Surface) void {
@@ -148,6 +189,20 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
 
     // What's there when a program appears isn't news.
     const first = self.root == null;
+
+    // Programs take their tree away before they clear the screen, and Orca
+    // would read what they had drawn. So the last tree stays for a moment.
+    if (snap != null or first) {
+        self.end = null;
+    } else {
+        const end = self.end orelse glib.getMonotonicTime() + 300 * std.time.us_per_ms;
+        self.end = end;
+        if (glib.getMonotonicTime() < end) {
+            self.refreshAt(surface, end);
+            return self.announceRequests(core, tmp, surface);
+        }
+        self.end = null;
+    }
 
     // Index the new nodes and find each one's parent.
     var by_id: Nodes = .empty;
@@ -197,12 +252,44 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         const parent_gone = if (p.parent_id) |pid| gone_ids.contains(pid) else false;
         if (!parent_gone) setHidden(obj.as(gtk.Accessible), true);
     }
+    // A screen reader compares where the focus was with where it is now, and
+    // only says what's new around it. By the time it does, the node that had
+    // the focus can be gone, such as an item that was filtered out or
+    // scrolled away, and then it reads everything around the new one again.
+    // So it stays for a moment, out of sight, in what's left of where it was.
+    const now = glib.getMonotonicTime();
+    if (self.left) |node| {
+        const parent_gone = if (node.private().parent_id) |id| gone_ids.contains(id) else false;
+        if (now >= self.left_until or parent_gone) {
+            node.release();
+            self.left = null;
+        }
+    }
     if (self.focused) |f| if (gone_ids.contains(f.private().id)) {
         self.focused = null;
+        if (shown.count() > 0) {
+            if (self.left) |node| node.release();
+            self.left = f;
+            self.left_until = now + std.time.us_per_s;
+            var parent = f.private().parent_id;
+            while (parent) |id| {
+                if (!gone_ids.contains(id)) break;
+                parent = if (self.nodes.get(id)) |node| node.private().parent_id else null;
+            }
+            const p = f.private();
+            p.parent_id = parent;
+            p.first_child = null;
+            p.next = null;
+            const acc = f.as(gtk.Accessible);
+            setHidden(acc, true);
+            const kept = if (parent) |id| self.nodes.get(id) else null;
+            acc.setAccessibleParent(if (kept) |node| node.as(gtk.Accessible) else surface.as(gtk.Accessible), null);
+        }
     };
+    if (self.left != null) self.refreshAt(surface, self.left_until);
     for (gone.items) |obj| {
         _ = self.nodes.remove(obj.private().id);
-        obj.release();
+        if (obj != self.left) obj.release();
     }
     log.debug("semantic tree refresh nodes={} shown={} gone={}", .{
         if (snap) |v| v.tree.nodes.len else 0, shown.count(), gone.items.len,
@@ -295,7 +382,15 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     // GTK that they were added.
     for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
 
+    const old_focus = self.focus_id;
     self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
+    // Ticking an item often changes a count too. Orca says the count first,
+    // unless it comes a little later.
+    const checked = if (self.focus_id) |id| if (by_id.get(id)) |node| node.checked else null else null;
+    if (old_focus != null and old_focus == self.focus_id and checked != self.focus_checked) {
+        self.quiet_until = now + 150 * std.time.us_per_ms;
+    }
+    self.focus_checked = checked;
     self.updateFocus(surface);
     try self.announceActive(tmp, surface, s, &by_id, &shown);
     try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
@@ -366,11 +461,16 @@ fn announceLive(
         var buf: std.ArrayList(u8) = .empty;
         try textOf(tmp, &buf, node, by_id, shown);
         const text = buf.items;
-        try next.ensureUnusedCapacity(alloc, 1);
-        next.putAssumeCapacity(node.id, try alloc.dupe(u8, text));
-        if (isNews(self.live.get(node.id), text, first, live)) {
-            self.announce(alloc, surface, text, live == .assertive);
+        const old = self.live.get(node.id);
+        const news = isNews(old, text, first, live);
+        const held = news and live != .assertive and glib.getMonotonicTime() < self.quiet_until;
+        if (held) self.refreshAt(surface, self.quiet_until);
+        // What's held back is still news the next time.
+        if (if (held) old else text) |said| {
+            try next.ensureUnusedCapacity(alloc, 1);
+            next.putAssumeCapacity(node.id, try alloc.dupe(u8, said));
         }
+        if (news and !held) self.announce(alloc, surface, text, live == .assertive);
     }
     self.clearLive(alloc);
     self.live.deinit(alloc);
