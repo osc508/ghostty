@@ -131,7 +131,8 @@ pub const Selection = struct {
 };
 
 /// A node (§7.3), without the fields that couldn't be used (§8.6). Field
-/// names match the wire format.
+/// names match the wire format, except `active`, `sel` and `protected`,
+/// which are now `active_descendant`, `selection` and `secret`.
 pub const Node = struct {
     id: u32,
     role: []const u8,
@@ -197,7 +198,7 @@ pub const Node = struct {
             if (comptime std.mem.eql(u8, name, "id") or
                 std.mem.eql(u8, name, "role") or
                 std.mem.eql(u8, name, "children")) continue;
-            if (object.get(name)) |v| @field(node, name) = switch (@TypeOf(@field(node, name))) {
+            if (get(object, name)) |v| @field(node, name) = switch (@TypeOf(@field(node, name))) {
                 ?[]const u8 => string(v),
                 []const u32 => ids: {
                     var ids: std.ArrayList(u32) = .empty;
@@ -208,9 +209,7 @@ pub const Node = struct {
                 []const CustomAction => try parseCustomActions(arena, list(v)),
                 ?bool => if (v == .bool) v.bool else null,
                 bool => if (comptime std.mem.eql(u8, name, "protected"))
-                    // Any mistake counts as true, so it can't expose a
-                    // password.
-                    v != .null and !(v == .bool and !v.bool)
+                    hides(v)
                 else
                     v == .bool and v.bool,
                 ?Checked => Checked.parse(v),
@@ -224,7 +223,28 @@ pub const Node = struct {
                 else => comptime unreachable,
             };
         }
+        if (object.get("secret")) |v| node.protected = node.protected or hides(v);
         return node;
+    }
+
+    /// A field by its name here. Two of them have other names since draft
+    /// 0.3.22, but programs that are already out still send the old ones.
+    fn get(object: *const std.json.ObjectMap, comptime name: []const u8) ?Value {
+        const renamed: ?[]const u8 = comptime if (std.mem.eql(u8, name, "active"))
+            "active_descendant"
+        else if (std.mem.eql(u8, name, "sel"))
+            "selection"
+        else
+            null;
+        if (renamed) |new| if (object.get(new)) |v| if (v != .null) return v;
+        return object.get(name);
+    }
+
+    /// Whether a value of `secret`, or `protected` as it used to be called,
+    /// hides the node's value. Any mistake counts as true, so it can't
+    /// expose a password.
+    fn hides(v: Value) bool {
+        return v != .null and !(v == .bool and !v.bool);
     }
 
     fn parseActions(arena: Allocator, items: []const Value) (Allocator.Error || Error)![]const []const u8 {
@@ -776,6 +796,38 @@ test "text is checked" {
     {
         var tree = try S.node("\"role\":\"textbox\",\"value\":\"hunter2\",\"protected\":true");
         defer tree.deinit();
+        try testing.expectEqual(null, tree.get(1).?.value);
+    }
+}
+
+test "fields have a new name and an old one" {
+    const S = struct {
+        fn node(comptime rest: []const u8) !Tree {
+            return try testApply(null, "{\"full\":true,\"seq\":1,\"root\":1,\"focus\":1,\"name\":\"t\",\"nodes\":[{\"id\":1,\"role\":\"combobox\",\"value\":\"ab\"," ++ rest ++ "}]}");
+        }
+    };
+    inline for (.{
+        "\"active_descendant\":7,\"selection\":{\"anchor\":1,\"focus\":2}",
+        "\"active\":7,\"sel\":{\"anchor\":1,\"focus\":2}",
+        // The new name wins.
+        "\"active_descendant\":7,\"active\":8,\"selection\":{\"anchor\":1,\"focus\":2},\"sel\":{\"anchor\":0,\"focus\":0}",
+    }) |fields| {
+        var tree = try S.node(fields);
+        defer tree.deinit();
+        const node = tree.get(1).?;
+        try testing.expectEqual(7, node.active);
+        try testing.expectEqual(Selection{ .anchor = 1, .focus = 2 }, node.sel);
+    }
+    // Either one hides a password, whatever the other says.
+    inline for (.{
+        "\"secret\":true",
+        "\"secret\":\"no\"",
+        "\"secret\":true,\"protected\":false",
+        "\"secret\":false,\"protected\":true",
+    }) |fields| {
+        var tree = try S.node(fields);
+        defer tree.deinit();
+        try testing.expect(tree.get(1).?.protected);
         try testing.expectEqual(null, tree.get(1).?.value);
     }
 }
