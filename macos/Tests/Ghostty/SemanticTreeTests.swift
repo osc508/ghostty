@@ -307,6 +307,53 @@ struct SemanticTreeTests {
         #expect(try element(6).accessibilityDisclosedByRow() == nil)
     }
 
+    /// VoiceOver only says that a row opens or closes if it's directly in the outline.
+    @Test func nestedRowsAreLikeAFlatList() throws {
+        func files(open: Bool, current: UInt32, grouped: Bool = false) -> [[String: Any]] {
+            let inside: [UInt32] = open ? [4, 5] : []
+            return [
+                node(1, "tree", ["label": "Files", "children": [2, 7]]),
+                node(2, "treeitem", ["label": "src", "expanded": true, "pos": 1, "size": 2, "children": [3, 6, 8]]),
+                node(3, "treeitem", ["label": "components", "expanded": open, "selected": current == 3, "pos": 1, "size": 2,
+                                     "children": grouped && open ? [9] : inside]),
+                node(4, "treeitem", ["label": "button", "selected": current == 4]), node(5, "treeitem", ["label": "menu"]),
+                node(6, "treeitem", ["label": "app", "pos": 2, "size": 2]), node(7, "treeitem", ["label": "README", "pos": 2, "size": 2]),
+                node(8, "button", ["label": "Delete"])] + (grouped && open ? [node(9, "group", ["children": inside])] : [])
+        }
+        try show(files(open: false, current: 3), focus: 3)
+        #expect(ids(try element(1).accessibilityChildren()) == [2, 3, 6, 7])
+        #expect(ids(try element(1).accessibilityRows()) == [2, 3, 6, 7])
+        #expect(ids(try element(2).accessibilityChildren()) == [8])
+        #expect(try element(3).accessibilityParent() as? SemanticTreeElement === element(1))
+        #expect(try element(8).accessibilityParent() as? SemanticTreeElement === element(2))
+
+        for grouped in [false, true] {
+            try show(files(open: false, current: 3), focus: 3)
+            try show(files(open: true, current: 3, grouped: grouped), focus: 3)
+            #expect(posted(.rowExpanded, on: try element(3)))
+            #expect(ids(try element(1).accessibilityChildren()) == [2, 3, 4, 5, 6, 7])
+            #expect(ids(try element(3).accessibilityChildren()) == [])
+            #expect(ids(try element(3).accessibilityDisclosedRows() as? [Any]) == [4, 5])
+            #expect(try element(4).accessibilityParent() as? SemanticTreeElement === element(1))
+            #expect(try element(4).accessibilityDisclosedByRow() as? SemanticTreeElement === element(3))
+            #expect(try [2, 3, 4, 7].map { try element($0).accessibilityDisclosureLevel() } == [0, 1, 2, 0])
+            #expect(try [2, 3, 4, 5, 6, 7].map { try element($0).accessibilityIndex() } == [0, 1, 2, 3, 4, 5])
+
+            // The outline's selection changes, and not the folder's.
+            try show(files(open: true, current: 4, grouped: grouped), focus: 4)
+            #expect(posted(.selectedRowsChanged, on: try element(1)))
+            #expect(!posted(.selectedChildrenChanged, on: try element(2)))
+            #expect(!posted(.selectedChildrenChanged, on: try element(3)))
+            try show(files(open: false, current: 3), focus: 3)
+            #expect(posted(.rowCollapsed, on: try element(3)))
+        }
+    }
+
+    /// The ids of a list of elements that assistive technology gets.
+    private func ids(_ elements: [Any]?) -> [UInt32]? {
+        (elements as? [SemanticTreeElement])?.map(\.node.id)
+    }
+
     @Test func otherNodesCanDescribeAField() throws {
         let nodes = { (fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "textbox", ["label": "Instructions", "value": ""].merging(fields) { $1 }),

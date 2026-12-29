@@ -797,7 +797,15 @@ class SemanticTreePresenter {
         of node: Ghostty.SemanticTree.Node,
         in nodes: [UInt32: Ghostty.SemanticTree.Node]
     ) -> [UInt32] {
-        node.children.filter { nodes[$0]?.selected == true }
+        // An outline has all of its rows, also the ones inside other rows.
+        guard node.role != "treeitem" else { return [] }
+        var selected: [UInt32] = [], todo = Array(node.children.reversed()), seen = Set<UInt32>()
+        while let id = todo.popLast() {
+            guard seen.insert(id).inserted, let child = nodes[id] else { continue }
+            if child.selected == true { selected.append(id) }
+            if node.role == "tree", ["treeitem", "group", "rowgroup"].contains(child.role) { todo += child.children.reversed() }
+        }
+        return selected
     }
 
     // MARK: Announcements
