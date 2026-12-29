@@ -354,6 +354,57 @@ struct SemanticTreeTests {
         (elements as? [SemanticTreeElement])?.map(\.node.id)
     }
 
+    @Test(arguments: [true, false]) func cellsHaveHeaders(_ placed: Bool) throws {
+        func cell(_ id: Int, _ role: String, _ row: Int, _ col: Int) -> [String: Any] {
+            node(id, role, placed ? ["label": "\(id)", "row": row, "col": col] : ["label": "\(id)"])
+        }
+        try show([
+            node(1, "grid", ["children": [10, 20, 30], "rows": 3, "cols": 2]),
+            node(10, "row", ["children": [11, 12]]), cell(11, "columnheader", 0, 0), cell(12, "columnheader", 0, 1),
+            node(20, "row", ["children": [21, 22]]), cell(21, "rowheader", 1, 0), cell(22, "gridcell", 1, 1),
+            node(30, "row", ["children": [31, 32]]), cell(31, "rowheader", 2, 0), cell(32, "gridcell", 2, 1)])
+        let columns = #selector(SemanticTreeElement.accessibilityColumnHeaderUIElements)
+        let rows = #selector(SemanticTreeElement.accessibilityRowHeaderUIElements)
+        #expect(ids(try element(1).accessibilityColumnHeaderUIElements()) == [11, 12])
+        #expect(ids(try element(1).accessibilityRowHeaderUIElements()) == [21, 31])
+        #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [12])
+        #expect(ids(try element(32).accessibilityRowHeaderUIElements()) == [31])
+        #expect(ids(try element(31).accessibilityColumnHeaderUIElements()) == [11])
+        #expect(try element(32).isAccessibilitySelectorAllowed(columns))
+        #expect(try element(32).isAccessibilitySelectorAllowed(rows))
+        // No header is its own, and rows have none.
+        #expect(try !element(31).isAccessibilitySelectorAllowed(rows))
+        #expect(try !element(12).isAccessibilitySelectorAllowed(columns))
+        #expect(try !element(12).isAccessibilitySelectorAllowed(rows))
+        #expect(try !element(30).isAccessibilitySelectorAllowed(columns))
+        #expect(try element(32).accessibilityRowIndexRange() == NSRange(location: 2, length: 1))
+        #expect(try element(32).accessibilityColumnIndexRange() == NSRange(location: 1, length: 1))
+        #expect(try element(1).accessibilityCell(forColumn: 1, row: 2) as? SemanticTreeElement === element(32))
+        #expect(try element(1).accessibilityCell(forColumn: 2, row: 2) == nil)
+    }
+
+    @Test func headersFollowTheTable() throws {
+        // A long table that has scrolled, two header rows, and a table in a cell.
+        func show(_ rows: [Int], hidden: Bool = false) throws {
+            try self.show([
+                node(1, "table", ["children": rows, "rows": 50001]), node(2, "rowgroup", ["children": [10, 20]]),
+                node(10, "row", ["children": [11, 12]]), node(11, "columnheader"), node(12, "columnheader"),
+                node(20, "row", ["children": [21, 22]]), node(21, "columnheader"), node(22, "columnheader", ["hidden": hidden]),
+                node(30, "row", ["children": [31, 32], "row": 900]), node(31, "cell"), node(32, "cell", ["children": [40]]),
+                node(40, "table", ["children": [41]]), node(41, "row", ["children": [42]]), node(42, "cell")])
+        }
+        try show([2, 30])
+        #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [12, 22])
+        #expect(try element(32).accessibilityRowIndexRange().location == 900)
+        #expect(ids(try element(42).accessibilityColumnHeaderUIElements()) == [])
+        #expect(ids(try element(1).accessibilityRowHeaderUIElements()) == [])
+        try show([2, 30], hidden: true)
+        #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [12])
+        try show([30])
+        #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [])
+        #expect(try !element(32).isAccessibilitySelectorAllowed(#selector(SemanticTreeElement.accessibilityColumnHeaderUIElements)))
+    }
+
     @Test func otherNodesCanDescribeAField() throws {
         let nodes = { (fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "textbox", ["label": "Instructions", "value": ""].merging(fields) { $1 }),

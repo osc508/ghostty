@@ -23,7 +23,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         accepts(name) && presenter?.perform(name, data, on: node) == true
     }
 
-    private var elements: [SemanticTreeElement] {
+    var elements: [SemanticTreeElement] {
         presenter?.children(of: node) ?? []
     }
 
@@ -277,8 +277,29 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return (accessibilityParent() as? SemanticTreeElement)?.elements.firstIndex { $0 === self } ?? 0
     }
 
-    override func accessibilityRowIndexRange() -> NSRange { NSRange(location: node.row ?? 0, length: 1) }
-    override func accessibilityColumnIndexRange() -> NSRange { NSRange(location: node.col ?? 0, length: 1) }
+    private var table: SemanticTable? { presenter?.table(around: self) }
+
+    override func accessibilityRowIndexRange() -> NSRange {
+        NSRange(location: table?.cell(self)?.row ?? node.row ?? 0, length: 1)
+    }
+
+    override func accessibilityColumnIndexRange() -> NSRange {
+        NSRange(location: table?.cell(self)?.col ?? node.col ?? 0, length: 1)
+    }
+
+    /// Browsers give these to a table and to each of its cells, and VoiceOver
+    /// says a cell's when the user gets to another column or row.
+    override func accessibilityColumnHeaderUIElements() -> [Any]? {
+        node.isTable ? table?.columnHeaders : table?.columnHeaders(of: self)
+    }
+
+    override func accessibilityRowHeaderUIElements() -> [Any]? {
+        node.isTable ? table?.rowHeaders : table?.rowHeaders(of: self)
+    }
+
+    override func accessibilityCell(forColumn column: Int, row: Int) -> Any? {
+        node.isTable ? table?.cell(row: row, col: column) : nil
+    }
 
     // MARK: Text
 
@@ -412,6 +433,9 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         case #selector(accessibilityColumnCount): return node.cols != nil
         case #selector(accessibilityRowIndexRange), #selector(accessibilityColumnIndexRange):
             return node.platformRole.0 == .cell
+        case #selector(accessibilityColumnHeaderUIElements): return accessibilityColumnHeaderUIElements()?.isEmpty == false
+        case #selector(accessibilityRowHeaderUIElements): return accessibilityRowHeaderUIElements()?.isEmpty == false
+        case #selector(accessibilityCell(forColumn:row:)): return node.isTable
         case #selector(accessibilitySelectedTextRange), #selector(accessibilitySelectedText),
              #selector(accessibilityInsertionPointLineNumber), #selector(accessibilityNumberOfCharacters),
              #selector(accessibilityVisibleCharacterRange), #selector(accessibilityString(for:)),

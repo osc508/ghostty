@@ -143,6 +143,12 @@ extension Ghostty.SemanticTree.Node {
         isTextField || (sel != nil && ["document", "code", "log"].contains(role))
     }
 
+    var isTable: Bool { role == "table" || role == "grid" }
+
+    var isCell: Bool {
+        ["cell", "gridcell", "columnheader", "rowheader"].contains(role)
+    }
+
     var isDialog: Bool {
         role == "dialog" || role == "alertdialog"
     }
@@ -423,6 +429,83 @@ struct SemanticRenames {
     }
 }
 
+/// Where the cells of a table are, and which headers belong to them.
+///
+/// Programs say where a cell is with `row` and `col`, which count from 0. Where
+/// they don't, a cell comes after the one before it. A column header heads every
+/// cell in its column, and a row header every cell in its row. The protocol has
+/// no cells that span several rows or columns.
+struct SemanticTable {
+    struct Cell {
+        let element: SemanticTreeElement
+        let row: Int
+        let col: Int
+
+        var isColumnHeader: Bool { element.node.role == "columnheader" }
+        var isRowHeader: Bool { element.node.role == "rowheader" }
+    }
+
+    private(set) var cells: [Cell] = []
+    private var nextRow = 0
+
+    init(_ table: SemanticTreeElement) {
+        addRows(in: table)
+    }
+
+    var columnHeaders: [SemanticTreeElement] { cells.filter(\.isColumnHeader).map(\.element) }
+    var rowHeaders: [SemanticTreeElement] { cells.filter(\.isRowHeader).map(\.element) }
+
+    func cell(_ element: SemanticTreeElement) -> Cell? {
+        cells.first { $0.element === element }
+    }
+
+    func cell(row: Int, col: Int) -> SemanticTreeElement? {
+        cells.first { $0.row == row && $0.col == col }?.element
+    }
+
+    /// A header isn't its own, so column headers have no column headers.
+    func columnHeaders(of element: SemanticTreeElement) -> [SemanticTreeElement] {
+        guard let cell = cell(element), !cell.isColumnHeader else { return [] }
+        return cells.filter { $0.isColumnHeader && $0.col == cell.col }.map(\.element)
+    }
+
+    func rowHeaders(of element: SemanticTreeElement) -> [SemanticTreeElement] {
+        guard let cell = cell(element), !cell.isRowHeader else { return [] }
+        return cells.filter { $0.isRowHeader && $0.row == cell.row }.map(\.element)
+    }
+
+    /// Rows may be grouped. What's inside a cell, such as another table, isn't
+    /// part of this one.
+    private mutating func addRows(in element: SemanticTreeElement) {
+        for child in element.elements {
+            switch child.node.role {
+            case "row": addRow(child)
+            case "rowgroup", "group", "generic": addRows(in: child)
+            default: break
+            }
+        }
+    }
+
+    private mutating func addRow(_ element: SemanticTreeElement) {
+        let found = Self.cells(in: element)
+        let row = element.node.row ?? found.lazy.compactMap(\.node.row).first ?? nextRow
+        nextRow = row + 1
+        var nextCol = 0
+        for cell in found {
+            let col = cell.node.col ?? nextCol
+            nextCol = col + 1
+            cells.append(Cell(element: cell, row: cell.node.row ?? row, col: col))
+        }
+    }
+
+    private static func cells(in element: SemanticTreeElement) -> [SemanticTreeElement] {
+        element.elements.flatMap { child -> [SemanticTreeElement] in
+            if child.node.isCell { return [child] }
+            return ["group", "generic"].contains(child.node.role) ? cells(in: child) : []
+        }
+    }
+}
+
 /// Presents a program's OSC 508 tree to assistive technology, in place of or
 /// beside the text of the surface it runs in.
 class SemanticTreePresenter {
@@ -440,6 +523,8 @@ class SemanticTreePresenter {
     private let source: Source
     private(set) var snapshot: Ghostty.SemanticTree?
     private var elements: [UInt32: SemanticTreeElement] = [:]
+    /// Those that something asked about since the last update.
+    private var tables: [UInt32: SemanticTable] = [:]
     /// The nodes that aren't hidden, and aren't inside one that is.
     private var shown: Set<UInt32> = []
     private var refreshing = false
@@ -545,6 +630,22 @@ class SemanticTreePresenter {
 
     func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
         node.children.compactMap { elements[$0] }.filter { !$0.node.hidden }
+    }
+
+    /// The table that an element is, or is a cell of.
+    func table(around element: SemanticTreeElement) -> SemanticTable? {
+        var next = element
+        if element.node.isCell {
+            repeat {
+                guard next !== root, let parent = next.parentID.flatMap({ elements[$0] }), !parent.node.isCell else { return nil }
+                next = parent
+            } while !next.node.isTable
+        }
+        guard next.node.isTable, elements[next.node.id] === next else { return nil }
+        if let table = tables[next.node.id] { return table }
+        let table = SemanticTable(next)
+        tables[next.node.id] = table
+        return table
     }
 
     /// The dialogs that an element is in, innermost first.
@@ -700,6 +801,7 @@ class SemanticTreePresenter {
         }
 
         elements = [:]
+        tables = [:]
         for node in snapshot?.tree.nodes ?? [] {
             // Programs may give an id to a different control once the old one
             // has gone, which is a new element as far as the platform knows.
