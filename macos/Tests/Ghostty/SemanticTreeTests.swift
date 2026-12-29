@@ -940,6 +940,29 @@ struct SemanticTreeTests {
         #expect(try places(2...2) == [[]])
     }
 
+    @Test func nodesWithoutBoundsUseTheOnesAroundThem() throws {
+        func rows(_ row: Int) -> [[String: Any]] {
+            [node(1, "group", ["children": [2, 9]]), node(2, "grid", ["children": [3, 6]]),
+             node(3, "row", ["bounds": [0, row, 20, 1], "children": [4, 5, 8]]),
+             node(4, "rowheader", ["label": "node"]), node(5, "gridcell", ["label": "4812", "children": [7]]),
+             node(6, "row", ["bounds": [0, row + 1, 20, 1]]), node(7, "link", ["bounds": [5, row, 2, 1]]),
+             node(8, "gridcell", ["hidden": true]), node(9, "status", ["value": "ready"])]
+        }
+        try show(rows(1))
+        func frame(_ id: UInt32) throws -> NSRect { presenter.frame(of: try element(id).node) }
+        #expect(try frame(4) == frame(3))
+        // What's inside comes first, and without any bounds it's the whole terminal.
+        #expect(try frame(5) == frame(7) && frame(2) == frame(3).union(frame(6)))
+        #expect(try frame(9) == window.convertToScreen(view.convert(view.bounds, to: nil)))
+        // One that has scrolled out of view is as far out as its row is.
+        try show(rows(500))
+        #expect(try frame(4) == frame(3) && frame(4).isEmpty)
+        // A cell that only has its row's place doesn't hide the row from the pointer.
+        try show([node(1, "grid", ["children": [2]]), node(2, "row", ["bounds": [0, 1, 20, 1], "children": [3]]), node(3, "gridcell", ["label": "node"])])
+        let cell = try frame(3)
+        #expect(presenter.hitTest(NSPoint(x: cell.midX, y: cell.midY)) === (try element(2)))
+    }
+
     @Test func activeDescendantsTakeTheFocusExceptFromTextFields() throws {
         let items = [node(2, "option"), node(3, "option")]
         try show([node(1, "listbox", ["children": [2, 3], "active": 3])] + items)

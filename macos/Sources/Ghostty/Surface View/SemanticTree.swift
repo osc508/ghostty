@@ -737,8 +737,22 @@ class SemanticTreePresenter {
                 .intersection(view.bounds)
         }
         let frames = children(of: node).filter { $0.node.bounds != nil }.map { localFrame(of: $0.node) }
-        guard let first = frames.first else { return view.bounds }
+        guard let first = frames.first else {
+            return boundsAround(node).map { localFrame(of: $0) } ?? view.bounds
+        }
         return frames.dropFirst().reduce(first) { $0.union($1) }
+    }
+
+    /// The nearest node around this one that says where it is. A table's row often
+    /// does when its cells don't, and an outline around the row says more than one
+    /// around the whole terminal.
+    private func boundsAround(_ node: Ghostty.SemanticTree.Node) -> Ghostty.SemanticTree.Node? {
+        var next = elements[node.id]
+        while let element = next, element.node.id != snapshot?.tree.root {
+            next = element.parentID.flatMap { elements[$0] }
+            if let next, next.node.bounds != nil { return next.node }
+        }
+        return nil
     }
 
     /// The smallest node at a point on the screen.
@@ -812,6 +826,7 @@ class SemanticTreePresenter {
                 elements[node.id] = SemanticTreeElement(presenter: self, node: node)
             }
         }
+        elements.values.forEach { $0.parentID = nil }
         for element in elements.values {
             for child in element.node.children {
                 elements[child]?.parentID = element.node.id
