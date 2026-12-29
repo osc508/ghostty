@@ -35,6 +35,8 @@ pub const Sequence = struct {
         index: ?u32 = null,
         more: bool = false,
         full: bool = false,
+        /// The session key (§6.2), or empty if there isn't one.
+        key: []const u8 = "",
 
         fn parse(text: []const u8) ?Params {
             var kind: ?Kind = null;
@@ -51,6 +53,7 @@ pub const Sequence = struct {
                     'n' => result.index = digits(u32, value),
                     'm' => result.more = std.mem.eql(u8, value, "1"),
                     'f' => result.full = std.mem.eql(u8, value, "1"),
+                    'k' => result.key = value,
                     else => {},
                 }
             }
@@ -144,11 +147,14 @@ pub const Inband = struct {
         seq: Sequence,
         now: u64,
     ) Allocator.Error!void {
-        // Trees can't be started by stray output, such as a file that
-        // happens to contain one (§6.2).
+        // A sequence without the session key is text that was only printed,
+        // such as a file or a log that contains one. It's as if it wasn't
+        // there, so it doesn't interrupt a message in chunks either (§6.2).
         if (!session.enabled) return;
+        const params = Sequence.Params.parse(seq.params) orelse return;
+        if (!session.key.matches(params.key)) return;
 
-        const message = try self.assemble(seq, now) orelse {
+        const message = try self.assemble(seq, params, now) orelse {
             if (self.partial) |p| if (p.params.full) session.arriving(now);
             return;
         };
@@ -170,9 +176,7 @@ pub const Inband = struct {
 
     /// Returns the message this sequence completes, if it does. The caller
     /// owns its JSON.
-    fn assemble(self: *Inband, seq: Sequence, now: u64) Allocator.Error!?Message {
-        const params = Sequence.Params.parse(seq.params) orelse return null;
-
+    fn assemble(self: *Inband, seq: Sequence, params: Sequence.Params, now: u64) Allocator.Error!?Message {
         // Any sequence that doesn't continue an unfinished message
         // discards it (§3.3).
         if (self.partial) |p| {
@@ -269,7 +273,7 @@ const Rig = struct {
         var session: Session = .init(testing.allocator, .{});
         errdefer session.deinit();
         try session.setWanted(true, 0);
-        try session.enable(0);
+        try session.enable(.for_tests, 0);
         session.clearReplies();
         return .{ .inband = .init(testing.allocator), .session = session };
     }
@@ -279,7 +283,13 @@ const Rig = struct {
         self.session.deinit();
     }
 
+    /// Sends a sequence with the session key.
     fn send(self: *Rig, params: []const u8, payload: []const u8) !void {
+        var buf: [128]u8 = undefined;
+        try self.sendExactly(try std.fmt.bufPrint(&buf, "{s}:k=12345.54321.33333", .{params}), payload);
+    }
+
+    fn sendExactly(self: *Rig, params: []const u8, payload: []const u8) !void {
         try self.inband.sequence(&self.session, .{
             .len = "\x1b]508;;\x1b\\".len + params.len + payload.len,
             .params = params,
@@ -309,6 +319,32 @@ test "sequences outside a session are ignored" {
     rig.session.end();
     try rig.send("t=update:f=1:i=1:n=0:m=1", test_encoded[0..20]);
     try testing.expect(rig.inband.partial == null);
+}
+
+test "sequences without the session's key are ignored" {
+    var rig: Rig = try .init();
+    defer rig.deinit();
+    try rig.sendExactly("t=update:f=1", test_encoded);
+    try rig.sendExactly("t=update:f=1:k=1.1.1", test_encoded);
+    try testing.expect(!rig.hasTree());
+
+    // They don't interrupt anything, hold off a retry or ask for a new tree.
+    try rig.send("t=update:f=1:i=7:n=0:m=1", test_encoded[0..31]);
+    try rig.sendExactly("t=clear", "");
+    try rig.sendExactly("t=update:f=1:i=7:n=1", "AAAA");
+    try rig.send("t=update:f=1:i=7:n=1", test_encoded[31..]);
+    try testing.expect(rig.hasTree());
+    try rig.sendExactly("t=clear", "");
+    try rig.sendExactly("t=update", "eyJzZXEiOjl9"); // {"seq":9}
+    try testing.expect(rig.hasTree());
+    try testing.expectEqual(0, rig.session.replies.items.len);
+
+    // Each session has its own.
+    try rig.session.enable(.{ .parts = .{ 1, 2, 3 } }, 0);
+    try rig.send("t=update:f=1", test_encoded);
+    try testing.expect(!rig.hasTree());
+    try rig.sendExactly("t=update:f=1:k=1.2.3", test_encoded);
+    try testing.expect(rig.hasTree());
 }
 
 test "chunks are joined before decoding" {
@@ -388,7 +424,7 @@ test "oversized messages are discarded" {
 
     try rig.inband.sequence(&rig.session, .{
         .len = sessionpkg.max_sequence_bytes + 1,
-        .params = "t=update:f=1",
+        .params = "t=update:f=1:k=12345.54321.33333",
         .payload = test_encoded,
     }, 0);
     try testing.expect(!rig.hasTree());

@@ -3,7 +3,7 @@
 //! tests.
 //!
 //! Specification: https://osc508.github.io/spec/. Section numbers in
-//! comments refer to draft 0.3.15.
+//! comments refer to draft 0.3.25.
 
 const inband = @import("inband.zig");
 const session = @import("session.zig");

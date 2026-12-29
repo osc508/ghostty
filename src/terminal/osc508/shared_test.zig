@@ -114,7 +114,7 @@ test "shared messages" {
         var session: Session = .init(testing.allocator, .{});
         defer session.deinit();
         try session.setWanted(true, 0);
-        try session.enable(0);
+        try session.enable(.for_tests, 0);
         var inband: Inband = .init(testing.allocator);
         defer inband.deinit();
         var stream: Stream = .init(.{

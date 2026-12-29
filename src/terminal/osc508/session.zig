@@ -41,6 +41,38 @@ pub const Flags = packed struct(u3) {
     bounds: bool = false,
 };
 
+/// Tells the program that started a session from text that is only printed,
+/// such as a file or a log. It's sent to the program with the capabilities,
+/// where printed text can't see it, and every sequence has to repeat it
+/// (§6.2). Never log it or show it.
+pub const Key = struct {
+    parts: [3]u16,
+
+    pub const for_tests: Key = .{ .parts = .{ 12345, 54321, 33333 } };
+
+    /// The longest key as text.
+    const max_len = "65535.65535.65535".len;
+
+    /// A new key. No part of one is 0, because an empty parameter counts as
+    /// 0 (§5).
+    pub fn random(io: std.Io) std.Io.RandomSecureError!Key {
+        while (true) {
+            var parts: [3]u16 = undefined;
+            try io.randomSecure(@ptrCast(&parts));
+            if (std.mem.indexOfScalar(u16, &parts, 0) == null) return .{ .parts = parts };
+        }
+    }
+
+    /// Whether `text` is this key, written exactly as it should be.
+    pub fn matches(self: Key, text: []const u8) bool {
+        var buf: [max_len]u8 = undefined;
+        const want = std.fmt.bufPrint(&buf, "{}.{}.{}", .{
+            self.parts[0], self.parts[1], self.parts[2],
+        }) catch unreachable;
+        return std.mem.eql(u8, want, text);
+    }
+};
+
 /// The actions without parameters, and their codes on the wire (§9.1).
 pub const Standard = enum(u16) {
     click = 1,
@@ -130,7 +162,7 @@ pub const Action = union(enum) {
 
 /// A message to the program (§5).
 pub const Reply = union(enum) {
-    capabilities: Flags,
+    capabilities: struct { flags: Flags, key: Key },
     /// Whether it's resynchronising after a rejected update (reason 1),
     /// rather than a consumer starting to want trees (reason 0) (§5).
     demand: bool,
@@ -140,12 +172,15 @@ pub const Reply = union(enum) {
     /// Write this as escape sequences (§3.2, §9.3).
     pub fn encode(self: Reply, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .capabilities => |flags| try writer.print("\x1b[?508;1;{};{};{};{};{}y", .{
+            .capabilities => |v| try writer.print("\x1b[?508;1;{};{};{};{};{};{};{};{}y", .{
                 version,
                 max_sequence_bytes / 1024,
                 max_message_bytes / 1024,
                 treepkg.max_nodes,
-                @as(u3, @bitCast(flags)),
+                @as(u3, @bitCast(v.flags)),
+                v.key.parts[0],
+                v.key.parts[1],
+                v.key.parts[2],
             }),
             .demand => |resync| try writer.writeAll(if (resync) "\x1b[?508;2;1y" else "\x1b[?508;2y"),
             .idle => try writer.writeAll("\x1b[?508;3y"),
@@ -241,6 +276,8 @@ pub const Session = struct {
     gpa: Allocator,
     flags: Flags,
     enabled: bool = false,
+    /// What every sequence has to repeat. Only set while enabled.
+    key: Key = undefined,
     accepts: Accepts = .{},
     /// Whether a consumer is attached. This outlives each session.
     wanted: bool = false,
@@ -280,10 +317,12 @@ pub const Session = struct {
 
     /// Start a session, replacing any that the last program left behind.
     /// The action modes start off, so a program is never sent an OSC
-    /// because one that crashed asked for them (§6.2).
-    pub fn enable(self: *Session, now: u64) Allocator.Error!void {
+    /// because one that crashed asked for them (§6.2). Every session needs a
+    /// new key, also if the mode was already set.
+    pub fn enable(self: *Session, key: Key, now: u64) Allocator.Error!void {
         self.end();
-        try self.replies.append(self.gpa, .{ .capabilities = self.flags });
+        try self.replies.append(self.gpa, .{ .capabilities = .{ .flags = self.flags, .key = key } });
+        self.key = key;
         self.enabled = true;
         if (self.wanted) try self.demand(demand_retry_ms, now, false);
     }
@@ -524,8 +563,8 @@ fn testStarted() !Session {
     var s: Session = .init(testing.allocator, .{ .numeric_actions = true });
     errdefer s.deinit();
     try s.setWanted(true, 0);
-    try s.enable(0);
-    try expectReplies(&s, "\x1b[?508;1;1;4;1024;10000;1y\x1b[?508;2y");
+    try s.enable(.for_tests, 0);
+    try expectReplies(&s, "\x1b[?508;1;1;4;1024;10000;1;12345;54321;33333y\x1b[?508;2y");
     try testReceive(&s, test_full, 0);
     try testing.expect(s.tree != null);
     return s;
@@ -537,6 +576,20 @@ fn expectReplies(s: *Session, expected: []const u8) !void {
     for (s.replies.items) |reply| try reply.encode(&out.writer);
     s.clearReplies();
     try testing.expectEqualStrings(expected, out.written());
+}
+
+test "keys are random, and compared exactly" {
+    const a: Key = try .random(testing.io);
+    const b: Key = try .random(testing.io);
+    try testing.expect(!std.mem.eql(u16, &a.parts, &b.parts));
+    for (a.parts) |part| try testing.expect(part != 0);
+
+    const key: Key = .{ .parts = .{ 1, 65535, 20 } };
+    try testing.expect(key.matches("1.65535.20"));
+    for ([_][]const u8{
+        "",            "1.65535",    "1.65535.2",  "1.65535.20.", "1.65535.20.1",            "01.65535.20",
+        "+1.65535.20", "1.65535.21", "1;65535;20", " 1.65535.20", "65535.65535.65535.65535",
+    }) |text| try testing.expect(!key.matches(text));
 }
 
 test "nothing happens before enable" {
@@ -551,7 +604,7 @@ test "nothing happens before enable" {
 test "consumers coming and going send demand and idle" {
     var s: Session = .init(testing.allocator, .{});
     defer s.deinit();
-    try s.enable(0);
+    try s.enable(.for_tests, 0);
     s.clearReplies();
     try s.setWanted(true, 0);
     try s.setWanted(true, 0);
@@ -627,7 +680,7 @@ test "nothing is sent or kept once a session ends" {
     try s.poll(9000);
     try expectReplies(&s, "");
     try testing.expect(s.tree == null and s.generation != generation);
-    try s.enable(0);
+    try s.enable(.for_tests, 0);
     try testing.expectEqual(Accepts{}, s.accepts);
 }
 
