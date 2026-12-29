@@ -331,14 +331,22 @@ struct SemanticRenames {
     /// change by themselves, such as a percentage, would never stop talking.
     static let gapAfterKey: TimeInterval = 0.5
     static let gap: TimeInterval = 5
+    /// How long typing has to stop before a suggestion is said, or the echo of
+    /// the next letter cuts it off.
+    static let pause: TimeInterval = 0.25
+    /// Roughly how long a character takes to say. Nothing tells when VoiceOver
+    /// is done.
+    static let timePerCharacter: TimeInterval = 0.05
 
     private var known: [UInt32: Text] = [:]
     private var saidAt = -TimeInterval.infinity
     private var due: TimeInterval?
+    /// The suggestion that was said last, and when VoiceOver may be done with it.
+    private var suggestion: (name: String, until: TimeInterval)?
 
     /// Takes the nodes the user is at now, and returns how long to wait before
     /// calling `say`, if there's something new to wait for.
-    mutating func update(_ nodes: [UInt32: Text], now: TimeInterval, keyAt: TimeInterval) -> TimeInterval? {
+    mutating func update(_ nodes: [UInt32: Text], now: TimeInterval, keyAt: TimeInterval, waitsForPause: Bool = false) -> TimeInterval? {
         // The user went elsewhere, so what was said before is over.
         if known.keys.allSatisfy({ nodes[$0] == nil }) { saidAt = -.infinity }
         // The platform reads a node when the user gets to it.
@@ -347,7 +355,7 @@ struct SemanticRenames {
             result[node.key] = old?.role == node.value.role ? old : node.value
         }
         guard nodes.contains(where: { known[$0.key]?.name != $0.value.name }) else { return nil }
-        let next = max(now + Self.delay, saidAt + (keyAt > saidAt ? Self.gapAfterKey : Self.gap))
+        let next = max(now + Self.delay, saidAt + (keyAt <= saidAt ? Self.gap : waitsForPause ? 0 : Self.gapAfterKey))
         // A key press can bring it forward, and then the later call does nothing.
         if let due, due <= next { return nil }
         due = next
@@ -356,15 +364,41 @@ struct SemanticRenames {
 
     /// The user typed, and another item is current. It's said like the same item
     /// with a new name, as long as anything about it is new.
-    mutating func replace(_ old: UInt32, with id: UInt32, saying text: Text) {
-        let before = known[old]
+    mutating func replace(_ old: UInt32?, with id: UInt32, saying text: Text) {
+        let before = old.flatMap { known[$0] }
         let isSame = before?.name == text.name && before?.value == text.value && before?.description == text.description
         known[id] = isSame ? text : Text(role: text.role, name: "", value: nil, description: nil, help: nil)
     }
 
-    /// Something else said this already.
-    mutating func heard(_ id: UInt32, _ text: Text) {
+    /// Say a suggestion again if it was still being said when the user typed.
+    mutating func typed(_ id: UInt32, _ text: Text, now: TimeInterval) -> Bool {
+        guard let suggestion, suggestion.name == text.name, now < suggestion.until else { return false }
+        known[id] = Text(role: text.role, name: "", value: nil, description: nil, help: nil)
+        return true
+    }
+
+    /// A suggestion is being said now.
+    mutating func saying(_ id: UInt32, _ text: Text, now: TimeInterval) {
         known[id] = text
+        let length = [text.name, text.value, text.help].compactMap { $0?.count }.reduce(0, +)
+        suggestion = (text.name, now + Double(length) * Self.timePerCharacter)
+    }
+
+    /// Don't say a suggestion after all, unless the user types on.
+    mutating func cancel(_ id: UInt32, _ text: Text) {
+        known[id] = text
+        suggestion = (text.name, .infinity)
+    }
+
+    /// Whether what's waiting is a node with something new to say, and its turn
+    /// has come.
+    func isDue(_ id: UInt32, _ text: Text, now: TimeInterval) -> Bool {
+        guard let due, now >= due - 0.01 else { return false }
+        return known[id].map { $0.role == text.role && $0.name != text.name } ?? false
+    }
+
+    mutating func postpone(until time: TimeInterval) {
+        due = time
     }
 
     /// What to say, given what the nodes say by now.
@@ -430,6 +464,10 @@ class SemanticTreePresenter {
     private var typedAt = -TimeInterval.infinity
     /// The item that the latest update made current because of what was typed.
     private weak var suggestion: SemanticTreeElement?
+    /// Whether the current suggestion waits for the user to stop typing, and
+    /// when it last became another one.
+    private var waitsForPause = false
+    private var suggestedAt = -TimeInterval.infinity
     /// What the last item that had the focus says.
     private var lastItem: String?
 
@@ -660,10 +698,11 @@ class SemanticTreePresenter {
             visit += node.children
         }
 
-        if let focus = focused, focus.node.isTextField, let before = oldNodes[focus.node.id], (before.value ?? "") != (focus.node.value ?? "") {
-            typedAt = now()
-        }
-        suggestion = typedSuggestion(oldFocus: oldFocus, oldItem: oldItem)
+        let edited = focused.map { focus in
+            focus.node.isTextField && oldNodes[focus.node.id].map { ($0.value ?? "") != (focus.node.value ?? "") } ?? false
+        } ?? false
+        if edited { typedAt = now() }
+        suggestion = typedSuggestion(oldFocus: oldFocus, oldItem: oldItem, edited: edited, oldNodes: oldNodes)
         notify(
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
@@ -781,7 +820,8 @@ class SemanticTreePresenter {
         // A search has its first result when it opens or soon after, and the
         // focus is in the field. From an item, the focus goes back to the field
         // when the user types, and then the item would talk over the echo.
-        let opens = !(old.focus?.node.isItem ?? false) && old.item == nil && activeItem(of: focus.node) != nil
+        // One that comes from typing is said once the user pauses.
+        let opens = !(old.focus?.node.isItem ?? false) && old.item == nil && activeItem(of: focus.node) != nil && suggestion == nil
         guard said != nil || opens || repeats else { return }
         // VoiceOver cuts off an announcement when it starts on the element that
         // has the focus. One that comes once it has started waits its turn. After
@@ -792,7 +832,7 @@ class SemanticTreePresenter {
             if repeats, let focus, focused === focus { parts = [text(of: focus.node), focus.node.help] + parts }
             if opens, let focus, focused === focus, let item = activeItem(of: focus.node) {
                 parts += [text(of: item.node), item.node.help]
-                if let text = textsAtUser()[item.node.id] { renames.heard(item.node.id, text) }
+                if let text = textsAtUser()[item.node.id] { renames.saying(item.node.id, text, now: now()) }
             }
             let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
             // VoiceOver starts on its hint for the item, which would come first.
@@ -802,15 +842,34 @@ class SemanticTreePresenter {
 
     /// The item that's current now because of what the user typed, if it's
     /// another one than before. Programs can update the items after the field,
-    /// so what counts is whether the last key changed the text. The arrow keys
-    /// don't, or they fill in the item itself.
-    private func typedSuggestion(oldFocus: SemanticTreeElement?, oldItem: SemanticTreeElement?) -> SemanticTreeElement? {
-        guard let focus = focused, focus === oldFocus, let oldItem, let item = activeItem(of: focus.node), item !== oldItem,
-              typedAt >= now() - sinceKey(), focus.node.value != name(of: item.node),
-              let text = textsAtUser()[item.node.id], !text.name.isEmpty
-        else { return nil }
-        renames.replace(oldItem.node.id, with: item.node.id, saying: text)
-        return item
+    /// even after the next key, so what counts is whether the last key changed
+    /// the text or came right after one that did. The arrow keys don't change
+    /// it, or they fill in the item itself.
+    private func typedSuggestion(
+        oldFocus: SemanticTreeElement?,
+        oldItem: SemanticTreeElement?,
+        edited: Bool,
+        oldNodes: [UInt32: Ghostty.SemanticTree.Node]
+    ) -> SemanticTreeElement? {
+        guard let focus = focused, focus === oldFocus, let item = activeItem(of: focus.node) else {
+            waitsForPause = false
+            return nil
+        }
+        let id = item.node.id
+        let isNew = item !== oldItem
+        let isRenamed = !isNew && oldNodes[id].map { name(of: $0) != name(of: item.node) } ?? false
+        if isNew || isRenamed { suggestedAt = now() }
+        guard typedAt >= now() - max(sinceKey(), SemanticRenames.pause), focus.node.value != name(of: item.node),
+              let text = textsAtUser()[id], !text.name.isEmpty
+        else {
+            // Another key made it current, so it doesn't have to wait.
+            if isNew || isRenamed { waitsForPause = false }
+            return nil
+        }
+        if isNew { renames.replace(oldItem?.node.id, with: id, saying: text) }
+        let isCutOff = edited && renames.typed(id, text, now: now())
+        if isNew || isRenamed || isCutOff { waitsForPause = true }
+        return isNew ? item : nil
     }
 
     /// What the nodes that the user is at say: the focused one, and the current
@@ -841,12 +900,34 @@ class SemanticTreePresenter {
     /// is told, but VoiceOver keeps quiet about it.
     private func announceRenames() {
         let time = now()
-        guard let wait = renames.update(textsAtUser(), now: time, keyAt: time - sinceKey()) else { return }
-        later(wait) { [weak self] in
-            guard let self else { return }
-            let interrupts = renameInterrupts()
-            for text in renames.say(textsAtUser(), now: now()) { announce(text, assertive: interrupts) }
+        guard let wait = renames.update(textsAtUser(), now: time, keyAt: time - sinceKey(), waitsForPause: waitsForPause) else { return }
+        later(wait) { [weak self] in self?.sayRenames() }
+    }
+
+    private func sayRenames() {
+        let time = now(), texts = textsAtUser()
+        var said: (id: UInt32, text: SemanticRenames.Text)?
+        if let focus = focused, let item = activeItem(of: focus.node), let text = texts[item.node.id],
+           renames.isDue(item.node.id, text, now: time) {
+            let keyAt = time - sinceKey()
+            let left = keyAt + SemanticRenames.pause - time
+            if waitsForPause, left > 0.01 {
+                renames.postpone(until: time + left)
+                later(left) { [weak self] in self?.sayRenames() }
+                return
+            }
+            // A key that neither changed the text nor the item, such as Return,
+            // means that the user is done with it.
+            if waitsForPause, typedAt < keyAt, suggestedAt < keyAt {
+                renames.cancel(item.node.id, text)
+            } else {
+                said = (item.node.id, text)
+            }
+            waitsForPause = false
         }
+        let interrupts = renameInterrupts()
+        for text in renames.say(texts, now: time) { announce(text, assertive: interrupts) }
+        if let said { renames.saying(said.id, said.text, now: time) }
     }
 
     /// Whether a new name answers a key press, such as Play turning into Pause.

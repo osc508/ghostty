@@ -227,24 +227,33 @@ struct SemanticTreeTests {
     }
 
     @Test func aSearchSaysItsFirstResultWhenItOpens() throws {
+        var time = 100.0, keyAt = 0.0
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { time += $0; $1() }
         func nodes(_ value: String, active: Int) -> [[String: Any]] {
             [node(1, "group", ["children": [2, 3]]), node(2, "combobox", ["label": "Search", "value": value, "active": active, "controls": [3]]),
              node(3, "listbox", ["label": "Results", "children": [4, 5]]),
              node(4, "option", ["label": "one", "pos": 1, "size": 2]), node(5, "option", ["label": "two", "pos": 2, "size": 2])]
         }
-        try show(nodes("", active: 4), focus: 2)
+        func press(_ nodes: [[String: Any]], focus: Int) throws {
+            time += 10
+            keyAt = time
+            try show(nodes, focus: focus)
+        }
+        try press(nodes("", active: 4), focus: 2)
         #expect(program.announced == ["one, 1 of 2"])
-        try show(nodes("t", active: 5), focus: 2)
-        #expect(program.announced == [])
+        try press(nodes("t", active: 5), focus: 2)
+        #expect(program.announced == ["two, 2 of 2"])
         // The results can come after the field.
-        try show(nodes("", active: 9), focus: 2)
-        try show(nodes("", active: 4), focus: 2)
+        try press(nodes("", active: 9), focus: 2)
+        try press(nodes("", active: 4), focus: 2)
         #expect(program.announced == ["one, 1 of 2"])
-        try show(nodes("t", active: 5), focus: 2)
-        try show(nodes("t", active: 5), focus: 5)
+        try press(nodes("t", active: 5), focus: 2)
+        try press(nodes("t", active: 5), focus: 5)
         #expect(program.announced == ["Results"])
         // Typing takes the focus back, and is echoed.
-        try show(nodes("tw", active: 5), focus: 2)
+        try press(nodes("tw", active: 5), focus: 2)
         #expect(program.announced == [])
     }
 
@@ -527,6 +536,121 @@ struct SemanticTreeTests {
         _ = try show("h", [(17, "help")], live: true)
         #expect(program.announced == ["Results, help"])
         #expect(wait(10) == [])
+    }
+
+    @Test func aSuggestionWaitsUntilTheTypingPauses() throws {
+        var time = 100.0, keyAt = 0.0
+        var waiting: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { waiting.append((time + $0, $1)) }
+        /// Lets time pass, and returns what was said and how long after the
+        /// last key, in hundredths of a second.
+        func wait(_ seconds: Double) -> [String] {
+            let end = time + seconds
+            var said: [String] = []
+            while let next = waiting.indices.filter({ waiting[$0].at <= end }).min(by: { waiting[$0].at < waiting[$1].at }) {
+                let timer = waiting.remove(at: next)
+                time = timer.at
+                program.announced = []
+                timer.run()
+                said += program.announced.map { "\($0) @\(Int(((time - keyAt) * 100).rounded()))" }
+            }
+            time = end
+            return said
+        }
+        /// Presses a key, and shows what it did 20 ms later.
+        func key(_ value: String, _ items: [(Int, String)], active: Int? = nil, focus: Int = 2) throws {
+            keyAt = time
+            time += 0.02
+            try show(value, items, active: active, focus: focus)
+        }
+        func show(_ value: String, _ items: [(Int, String)], active: Int? = nil, focus: Int = 2) throws {
+            let active = active ?? items.first?.0
+            let options = items.enumerated().map { node($1.0, "option", ["label": $1.1, "pos": $0 + 1, "size": items.count]) }
+            try self.show([node(1, "group", ["children": [2, 3, 9]]), node(9, "button", ["label": "Other"]),
+                           node(2, "searchbox", ["label": "Search", "value": value, "controls": [3], "active": active.map { $0 as Any } ?? NSNull()]),
+                           node(3, "listbox", ["label": "Results", "children": items.map(\.0)])] + options, focus: focus)
+        }
+        let all = [(10, "agents"), (11, "skills"), (12, "stats")], few = [(11, "skills"), (12, "stats")], one = [(11, "skills")]
+        try show("", all)
+        #expect(wait(10).count == 1)
+
+        // One letter at a time.
+        try key("s", few)
+        #expect(wait(5) == ["skills, 1 of 2 @25"])
+        // It was said already, so it isn't said again.
+        try key("sk", one)
+        #expect(wait(5) == [])
+
+        // A burst that keeps the first suggestion, with new ids or the same.
+        for ids in [[20, 21, 22], [30, 30, 30]] {
+            try key("", all)
+            _ = wait(5)
+            for (id, value) in zip(ids, ["s", "sk", "ski"]) {
+                try key(value, [(id, "skills")])
+                #expect(wait(0.12) == [])
+            }
+            #expect(wait(5) == ["skills, 1 of 1 @25"])
+        }
+        // Another one with each letter, and a list that opens on the first.
+        try key("", [])
+        _ = wait(5)
+        for (value, name) in [("s", "skills"), ("st", "stats"), ("sta", "status")] {
+            try key(value, [(40, name)])
+            #expect(wait(0.18) == [])
+        }
+        #expect(wait(5) == ["status, 1 of 1 @25"])
+
+        // The next letter cuts it off, so it's said again.
+        try key("", all)
+        _ = wait(5)
+        try key("s", few)
+        #expect(wait(0.3) == ["skills, 1 of 2 @25"])
+        try key("sk", one)
+        #expect(wait(5) == ["skills, 1 of 1 @25"])
+        // The items come after the next letter.
+        try key("", all)
+        _ = wait(5)
+        try key("s", all)
+        #expect(wait(0.05) == [])
+        keyAt = time
+        time += 0.02
+        try show("s", few)
+        #expect(!(try posted(.selectedChildrenChanged, on: element(2))))
+        time += 0.02
+        try show("sk", one)
+        #expect(wait(5) == ["skills, 1 of 1 @25"])
+
+        // Return, a list that closes and another focus cancel it.
+        try key("", all)
+        _ = wait(5)
+        try key("s", few)
+        #expect(wait(0.1) == [])
+        keyAt = time
+        #expect(wait(5) == [])
+        // But it wasn't said then, so typing on does.
+        try key("sk", one)
+        #expect(wait(5) == ["skills, 1 of 1 @25"])
+        for closes in [true, false] {
+            try key("", all)
+            _ = wait(5)
+            try key("s", few)
+            #expect(wait(0.1) == [])
+            try key("s", closes ? [] : few, focus: closes ? 2 : 9)
+            #expect(wait(5) == [])
+        }
+
+        // An arrow key moves on right away, also with a name that's reused.
+        try key("", all)
+        _ = wait(5)
+        try key("s", few)
+        _ = wait(5)
+        try key("s", few, active: 12)
+        #expect(try posted(.selectedChildrenChanged, on: element(2)))
+        #expect(wait(5) == [])
+        try key("s", [(11, "skills"), (12, "status")], active: 12)
+        #expect(wait(5) == ["status @17"])
     }
 
     @Test func aNewNameInterruptsAfterAKeyPress() throws {
