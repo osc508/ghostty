@@ -322,6 +322,19 @@ struct SemanticTreeTests {
         #expect(try read() == [])
     }
 
+    @Test func thereIsALimitToTheTextOfOtherNodes() throws {
+        let long = String(repeating: "a", count: 3000)
+        try show([
+            node(1, "group", ["children": [2, 3, 6]]),
+            node(2, "textbox", ["label": "Notes", "value": "", "described_by": [3]]),
+            node(3, "group", ["label": "Help", "children": [4, 5]]), node(4, "text", ["value": long]), node(5, "text", ["value": long]),
+            node(6, "textbox", ["label": "Name", "value": "", "described_by": [4]])], focus: 2)
+        let read = { (id: UInt32) in try #require(try self.element(id).accessibilityCustomContent.first?.value) }
+        #expect(try read(2).hasPrefix("Help, aaa"))
+        #expect(try read(2).count <= SemanticTreePresenter.relatedTextLimit + 2)
+        #expect(try read(6) == long)
+    }
+
     @Test func dialogsAreIntroducedOnceWhenTheFocusMovesIn() throws {
         let nodes = { (role: String, fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "button", ["label": "Delete"]),

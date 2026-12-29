@@ -564,8 +564,28 @@ class SemanticTreePresenter {
         return nil
     }
 
+    /// How much a name or description made from other nodes can say, in
+    /// characters, and how many nodes it's made from.
+    static let relatedTextLimit = 4096
+    static let relatedNodeLimit = 1000
+
+    /// What the nodes that another one refers to say, with everything in them.
+    /// Every node of a tree can refer to one that holds the whole tree, so this
+    /// stops at a limit instead of reading all of it for each.
     private func texts(_ ids: [UInt32]) -> String {
-        ids.compactMap { elements[$0]?.node }.map { text(of: $0) }.filter { !$0.isEmpty }.joined(separator: ", ")
+        var text = ""
+        var left = Self.relatedNodeLimit
+        var todo = Array(ids.compactMap { elements[$0]?.node }.prefix(left).reversed())
+        while let node = todo.popLast(), left > 0, text.utf8.count < Self.relatedTextLimit {
+            left -= 1
+            for part in [node.label, node.protected ? nil : node.value] {
+                guard let part, !part.isEmpty else { continue }
+                if !text.isEmpty { text += ", " }
+                text += part.prefix(max(0, Self.relatedTextLimit - text.utf8.count))
+            }
+            todo += children(of: node).prefix(left).map(\.node).reversed()
+        }
+        return text
     }
 
     private func name(of node: Ghostty.SemanticTree.Node) -> String {

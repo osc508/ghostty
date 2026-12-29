@@ -17,6 +17,19 @@ pub const max_children = 2000;
 pub const max_text_bytes = 1024;
 pub const max_value_bytes = 16 * 1024;
 pub const max_custom_actions = 16;
+/// How many ids of `labelled_by`, `described_by` and `controls` count.
+pub const max_related = 16;
+/// How much text a name or description made from other nodes can have.
+pub const max_related_text_bytes = 4096;
+
+/// The start of a text that fits in a number of bytes, cut between
+/// characters.
+pub fn clip(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+    return text[0..end];
+}
 
 pub const Checked = enum {
     false,
@@ -202,7 +215,12 @@ pub const Node = struct {
                 ?[]const u8 => string(v),
                 []const u32 => ids: {
                     var ids: std.ArrayList(u32) = .empty;
-                    for (list(v)) |item| if (nodeId(item)) |id| try ids.append(arena, id);
+                    for (list(v)) |item| {
+                        const id = nodeId(item) orelse continue;
+                        if (std.mem.indexOfScalar(u32, ids.items, id) != null) continue;
+                        try ids.append(arena, id);
+                        if (ids.items.len == max_related) break;
+                    }
                     break :ids ids.items;
                 },
                 []const []const u8 => try parseActions(arena, list(v)),
@@ -771,6 +789,29 @@ test "depth is limited" {
             tree.deinit();
         } else try testing.expectError(error.LimitExceeded, testApply(null, out.written()));
     }
+}
+
+test "only the first related nodes count" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const update = try Update.parse(arena.allocator(),
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[{"id":1,"role":"group",
+        \\"labelled_by":[2,2,0,"x",2],
+        \\"described_by":[20,2,3,4,5,6,7,8,2,9,10,11,12,13,14,15,16,17,18],
+        \\"controls":[2,3]}]}
+    );
+    const node = update.nodes[0];
+    try testing.expectEqualSlices(u32, &.{2}, node.labelled_by);
+    try testing.expectEqualSlices(u32, &.{ 20, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, node.described_by);
+    try testing.expectEqualSlices(u32, &.{ 2, 3 }, node.controls);
+}
+
+test "joined text is cut between characters" {
+    try testing.expectEqualStrings("abc", clip("abc", 3));
+    try testing.expectEqualStrings("ab", clip("abc", 2));
+    try testing.expectEqualStrings("a", clip("a\u{e9}b", 2));
+    try testing.expectEqualStrings("a\u{e9}", clip("a\u{e9}b", 3));
+    try testing.expectEqualStrings("", clip("\u{1f600}", 3));
 }
 
 test "text is checked" {

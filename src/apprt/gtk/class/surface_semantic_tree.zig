@@ -775,7 +775,8 @@ fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const
 }
 
 /// What the nodes that `labelled_by` or `described_by` lists say, or null
-/// if that's nothing. They may be hidden, as in ARIA.
+/// if that's nothing. They may be hidden, as in ARIA. Many nodes can refer
+/// to the same long texts, so there's a limit to what each of them copies.
 fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (ids) |id| {
@@ -783,7 +784,8 @@ fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Er
         const text = node.label orelse if (node.protected) null else node.value;
         if (text) |t| if (t.len > 0) {
             if (out.items.len > 0) try out.append(alloc, ' ');
-            try out.appendSlice(alloc, t);
+            try out.appendSlice(alloc, osc508.clip(t, osc508.max_related_text_bytes -| out.items.len));
+            if (out.items.len >= osc508.max_related_text_bytes) break;
         };
     }
     return if (out.items.len > 0) out.items else null;
@@ -1365,6 +1367,23 @@ test "the text of a paragraph has its label" {
     // Other nodes have a name for it.
     const field: osc508.Node = .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" };
     try testing.expectEqualStrings("Ada", try platformText(alloc, &field));
+}
+
+test "there's a limit to the text from other nodes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const long: [3000]u8 = @splat('a');
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "group", .labelled_by = &.{ 2, 3, 4 }, .children = &.{ 2, 3, 4 } },
+        .{ .id = 2, .role = "text", .value = &long },
+        .{ .id = 3, .role = "text", .value = &long },
+        .{ .id = 4, .role = "text", .value = "end" },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    const name = (try platformLabel(alloc, &nodes[0], &tree.by_id)).?;
+    try testing.expect(name.len > 3000 and name.len <= osc508.max_related_text_bytes + 1);
+    try testing.expect(!std.mem.endsWith(u8, name, "end"));
 }
 
 test "names and descriptions come from other nodes when there's no text" {

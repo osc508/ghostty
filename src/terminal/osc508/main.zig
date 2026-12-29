@@ -24,6 +24,8 @@ pub const Session = session.Session;
 pub const Tree = tree.Tree;
 pub const Update = tree.Update;
 
+pub const clip = tree.clip;
+pub const max_related_text_bytes = tree.max_related_text_bytes;
 pub const max_sequence_bytes = session.max_sequence_bytes;
 pub const max_message_bytes = session.max_message_bytes;
 
