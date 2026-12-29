@@ -447,6 +447,88 @@ struct SemanticTreeTests {
         #expect(wait(10) == [])
     }
 
+    @Test func aSuggestionIsSaidAfterTyping() throws {
+        var time = 100.0, keyAt = 0.0
+        var waiting: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { waiting.append((time + $0, $1)) }
+        func wait(_ seconds: Double) -> [String] {
+            program.announced = []
+            let end = time + seconds
+            while let next = waiting.indices.filter({ waiting[$0].at <= end }).min(by: { waiting[$0].at < waiting[$1].at }) {
+                let timer = waiting.remove(at: next)
+                time = timer.at
+                timer.run()
+            }
+            time = end
+            return program.announced
+        }
+        /// Shows a field and its suggestions, as ids and names, the first of
+        /// which is current unless another is. Returns whether the platform is
+        /// told of another item, which makes VoiceOver read it right away.
+        func show(_ value: String, _ items: [(Int, String)], active: Int? = nil, key: Bool = true, live: Bool = false) throws -> Bool {
+            if key { keyAt = time - 0.01 }
+            let active = active ?? items.first?.0
+            let options = items.enumerated().map { index, item in
+                node(item.0, "option", ["label": item.1, "pos": index + 1, "size": items.count, "selected": item.0 == active])
+            }
+            try self.show([node(1, "group", ["children": [2, 3]]),
+                           node(2, "combobox", ["label": "Search", "value": value, "controls": [3], "active": active.map { $0 as Any } ?? NSNull()]),
+                           node(3, "listbox", ["label": "Results", "children": items.map(\.0), "live": live ? "polite" : NSNull()])] + options, focus: 2)
+            return try posted(.selectedChildrenChanged, on: element(2)) || posted(.selectedChildrenChanged, on: element(3))
+        }
+
+        _ = try show("", [(4, "agents"), (5, "mcps"), (6, "skills")])
+        #expect(wait(10) == ["agents, 1 of 3"])
+        // New ids, and an item that was in the list already.
+        #expect(try !show("m", [(7, "mcps"), (8, "models")]))
+        #expect(program.announced == [])
+        #expect(wait(10) == ["mcps, 1 of 2"])
+        #expect(try !show("mo", [(8, "models")]))
+        #expect(wait(10) == ["models, 1 of 1"])
+        // The same item stays current, or gets another id.
+        #expect(try !show("mod", [(8, "models")]))
+        #expect(try !show("mode", [(9, "models")]))
+        #expect(wait(10) == [])
+
+        // The arrow keys move through the list, also if they fill it in.
+        _ = try show("m", [(10, "mcps"), (11, "models")])
+        _ = wait(10)
+        #expect(try show("m", [(10, "mcps"), (11, "models")], active: 11))
+        #expect(wait(10) == [])
+        #expect(try show("mcps", [(10, "mcps"), (11, "models")], active: 10))
+        #expect(wait(10) == [])
+
+        // The items can come after the field.
+        #expect(try !show("s", [(10, "mcps"), (11, "models")]))
+        time += 0.3
+        #expect(try !show("s", [(12, "skills")], key: false))
+        #expect(wait(10) == ["skills, 1 of 1"])
+
+        // Fast typing only has the latest one said, once, also when it gets
+        // another name or the list goes away in between.
+        #expect(try !show("st", [(13, "stats")]))
+        #expect(wait(0.05) == [])
+        #expect(try !show("sta", [(14, "status")]))
+        #expect(wait(0.05) == [])
+        #expect(try !show("star", [(14, "start")]))
+        #expect(wait(10) == ["start, 1 of 1"])
+        _ = try show("x", [])
+        _ = wait(10)
+        _ = try show("", [(15, "agents")])
+        #expect(wait(0.05) == [])
+        #expect(try !show("e", [(16, "exit")]))
+        #expect(wait(10) == ["exit, 1 of 1"])
+
+        // Live regions already say it.
+        _ = try show("e", [(16, "exit")], live: true)
+        _ = wait(10)
+        _ = try show("h", [(17, "help")], live: true)
+        #expect(program.announced == ["Results, help"])
+        #expect(wait(10) == [])
+    }
+
     @Test func aNewNameInterruptsAfterAKeyPress() throws {
         var time = 100.0, keyAt = 0.0
         var waiting: [() -> Void] = []

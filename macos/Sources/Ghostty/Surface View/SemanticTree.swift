@@ -313,6 +313,8 @@ struct SemanticRenames {
         let role: String
         let name: String
         let value: String?
+        let description: String?
+        /// The description and position.
         let help: String?
 
         /// The name, and what else is new along with it.
@@ -350,6 +352,19 @@ struct SemanticRenames {
         if let due, due <= next { return nil }
         due = next
         return next - now
+    }
+
+    /// The user typed, and another item is current. It's said like the same item
+    /// with a new name, as long as anything about it is new.
+    mutating func replace(_ old: UInt32, with id: UInt32, saying text: Text) {
+        let before = known[old]
+        let isSame = before?.name == text.name && before?.value == text.value && before?.description == text.description
+        known[id] = isSame ? text : Text(role: text.role, name: "", value: nil, description: nil, help: nil)
+    }
+
+    /// Something else said this already.
+    mutating func heard(_ id: UInt32, _ text: Text) {
+        known[id] = text
     }
 
     /// What to say, given what the nodes say by now.
@@ -411,6 +426,10 @@ class SemanticTreePresenter {
     /// When something was last announced, or VoiceOver was given something to
     /// say about the state of the focused element.
     private var spokeAt = -TimeInterval.infinity
+    /// When the text of the field that has the focus last changed.
+    private var typedAt = -TimeInterval.infinity
+    /// The item that the latest update made current because of what was typed.
+    private weak var suggestion: SemanticTreeElement?
     /// What the last item that had the focus says.
     private var lastItem: String?
 
@@ -641,6 +660,10 @@ class SemanticTreePresenter {
             visit += node.children
         }
 
+        if let focus = focused, focus.node.isTextField, let before = oldNodes[focus.node.id], (before.value ?? "") != (focus.node.value ?? "") {
+            typedAt = now()
+        }
+        suggestion = typedSuggestion(oldFocus: oldFocus, oldItem: oldItem)
         notify(
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
@@ -682,7 +705,8 @@ class SemanticTreePresenter {
             if before.expanded != now.expanded, let expanded = now.expanded, now.role == "treeitem" || now.role == "row" {
                 post(element, expanded ? .rowExpanded : .rowCollapsed, nil)
             }
-            if selection(of: before, in: oldNodes) != selection(of: now, in: nodes) {
+            let selected = selection(of: now, in: nodes)
+            if selection(of: before, in: oldNodes) != selected, suggestion == nil || selected != suggestion.map({ [$0.node.id] }) {
                 post(element, element.hasRows ? .selectedRowsChanged : .selectedChildrenChanged, nil)
             }
         }
@@ -693,8 +717,10 @@ class SemanticTreePresenter {
             post(focus ?? view, .focusedUIElementChanged, nil)
         }
         // The focus stays in the field, where the user is typing, so this is
-        // how browsers say that another item is current.
-        if let focus, let item = activeItem(of: focus.node), item !== oldItem, surfaceIsFocused {
+        // how browsers say that another item is current. After typing, VoiceOver
+        // would start on the item and then cut it off to echo the letter, so
+        // it's announced instead.
+        if suggestion == nil, let focus, let item = activeItem(of: focus.node), item !== oldItem, surfaceIsFocused {
             post(focus, .selectedChildrenChanged, nil)
         }
     }
@@ -766,11 +792,25 @@ class SemanticTreePresenter {
             if repeats, let focus, focused === focus { parts = [text(of: focus.node), focus.node.help] + parts }
             if opens, let focus, focused === focus, let item = activeItem(of: focus.node) {
                 parts += [text(of: item.node), item.node.help]
+                if let text = textsAtUser()[item.node.id] { renames.heard(item.node.id, text) }
             }
             let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
             // VoiceOver starts on its hint for the item, which would come first.
             if !text.isEmpty { announce(text, assertive: repeats) }
         }
+    }
+
+    /// The item that's current now because of what the user typed, if it's
+    /// another one than before. Programs can update the items after the field,
+    /// so what counts is whether the last key changed the text. The arrow keys
+    /// don't, or they fill in the item itself.
+    private func typedSuggestion(oldFocus: SemanticTreeElement?, oldItem: SemanticTreeElement?) -> SemanticTreeElement? {
+        guard let focus = focused, focus === oldFocus, let oldItem, let item = activeItem(of: focus.node), item !== oldItem,
+              typedAt >= now() - sinceKey(), focus.node.value != name(of: item.node),
+              let text = textsAtUser()[item.node.id], !text.name.isEmpty
+        else { return nil }
+        renames.replace(oldItem.node.id, with: item.node.id, saying: text)
+        return item
     }
 
     /// What the nodes that the user is at say: the focused one, and the current
@@ -782,7 +822,8 @@ class SemanticTreePresenter {
             let node = element.node
             texts[node.id] = .init(
                 role: node.role, name: name(of: node),
-                value: node.isTextField || node.protected || node.num != nil ? nil : node.value, help: node.help)
+                value: node.isTextField || node.protected || node.num != nil ? nil : node.value,
+                description: node.description, help: node.help)
         }
         return texts
     }
