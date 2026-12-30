@@ -836,11 +836,15 @@ fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Er
     return if (out.items.len > 0) out.items else null;
 }
 
-/// The text of the node, for text fields and paragraphs. GTK gives
-/// paragraphs no name, so the label of one goes in its text.
+/// The text of the node. GTK gives a paragraph no name. Orca leaves out a row
+/// header's name if it has just said what's around it, but it does read its
+/// text. So the label of either goes in its text.
 fn platformText(alloc: Allocator, node: *const osc508.Node) Allocator.Error![]const u8 {
     const value = if (node.protected) "" else node.value orelse "";
-    if (platformRole(node) != .paragraph) return value;
+    switch (platformRole(node)) {
+        .paragraph, .row_header => {},
+        else => return value,
+    }
     const label = node.label orelse "";
     if (label.len == 0) return value;
     if (value.len == 0) return label;
@@ -1438,6 +1442,17 @@ test "the text of a paragraph has its label" {
     // Other nodes have a name for it.
     const field: osc508.Node = .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" };
     try testing.expectEqualStrings("Ada", try platformText(alloc, &field));
+}
+
+test "the text of a row header has its label" {
+    const alloc = testing.allocator;
+    const header: osc508.Node = .{ .id = 1, .role = "rowheader", .label = "Ada Berg" };
+    try testing.expectEqualStrings("Ada Berg", try platformText(alloc, &header));
+    // Orca reads the names of these.
+    const cell: osc508.Node = .{ .id = 2, .role = "cell", .label = "Oslo" };
+    try testing.expectEqualStrings("", try platformText(alloc, &cell));
+    const column: osc508.Node = .{ .id = 3, .role = "columnheader", .label = "City" };
+    try testing.expectEqualStrings("", try platformText(alloc, &column));
 }
 
 test "there's a limit to the text from other nodes" {
