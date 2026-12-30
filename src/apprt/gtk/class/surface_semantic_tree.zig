@@ -25,6 +25,7 @@ const Application = @import("application.zig").Application;
 const Surface = @import("surface.zig").Surface;
 const CoreSurface = @import("../../../Surface.zig");
 const Snapshot = CoreSurface.SemanticTreeSnapshot;
+const Headers = @import("surface_semantic_headers.zig").News;
 
 const log = std.log.scoped(.gtk_ghostty_semantic_tree);
 
@@ -43,6 +44,9 @@ focus_id: ?u32 = null,
 
 /// Whether that node was checked.
 focus_checked: @FieldType(osc508.Node, "checked") = null,
+
+/// The headers to say with the table cell that has the focus.
+headers: Headers = .{},
 
 /// The item a focused text field said was current, and a hash of what
 /// was said about it, so it's read again only when it changes.
@@ -93,6 +97,7 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
     if (self.left) |node| node.release();
     self.left = null;
     self.clearLive(alloc);
+    self.headers.deinit(alloc);
     self.root = null;
     self.focused = null;
     self.focus_id = null;
@@ -354,7 +359,25 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         scale_util.widgetSurfaceScale(widget),
         .{ .w = widget.getWidth(), .h = widget.getHeight() },
     );
-    _ = try cells.frameOf(tmp, s.tree.root, &by_id, &shown, &frames);
+    _ = try cells.frameOf(tmp, s.tree.root, cells.whole, &by_id, &shown, &frames);
+
+    // A cell's headers are in its description before it has the focus, or a
+    // screen reader wouldn't say them. What had the focus loses its own only
+    // afterwards, as they would be said on the way out.
+    const old_focus = self.focus_id;
+    self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
+    const leaving: ?*SemanticNode = if (self.focused) |f|
+        if (f.private().id != self.focus_id) f else null
+    else
+        null;
+    const leaving_text = if (leaving) |f| try tmp.dupe(u8, self.headers.textFor(f.private().id)) else "";
+    if (!surface.isFocused()) {
+        self.headers.leave(alloc);
+    } else if (self.focus_id) |id| {
+        try self.headers.focus(alloc, tmp, &by_id, &parent_of, id);
+    } else {
+        self.headers.deinit(alloc);
+    }
 
     // Link the nodes up and bring their attributes up to date.
     var it = self.nodes.iterator();
@@ -385,7 +408,11 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         obj.update(
             node,
             try platformLabel(tmp, node, &by_id),
-            try platformDescription(tmp, node, &by_id),
+            try withHeaders(
+                tmp,
+                if (obj == leaving) leaving_text else self.headers.textFor(node.id),
+                try platformDescription(tmp, node, &by_id),
+            ),
             try platformText(tmp, node),
         );
     }
@@ -408,8 +435,6 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     // GTK that they were added.
     for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
 
-    const old_focus = self.focus_id;
-    self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
     // Ticking an item often changes a count too. Orca says the count first,
     // unless it comes a little later.
     const checked = if (self.focus_id) |id| if (by_id.get(id)) |node| node.checked else null else null;
@@ -418,6 +443,10 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     }
     self.focus_checked = checked;
     self.updateFocus(surface);
+    if (leaving) |obj| if (leaving_text.len > 0) {
+        const node = by_id.get(obj.private().id).?;
+        setString(obj.as(gtk.Accessible), .description, try platformDescription(tmp, node, &by_id));
+    };
     try self.announceActive(tmp, surface, s, &by_id, &shown);
     try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
     try self.announceRequests(core, tmp, surface);
@@ -637,12 +666,18 @@ const Cells = struct {
     }
 
     /// The part of the surface a node covers: its bounds, or else what its
-    /// children cover, or else everything. Also puts it in `frames`, with
-    /// those of everything below it.
+    /// children cover, or else `around`, the bounds of the nearest node around
+    /// it that has them. A table's row often does when its cells don't. Also
+    /// puts it in `frames`, with those of everything below it.
+    ///
+    /// GTK gives the pointer the last node whose frame it's in, wherever its
+    /// parent is, so a cell without bounds is found instead of its row. That's
+    /// still closer than when it covered everything and hid all other rows.
     fn frameOf(
         self: Cells,
         alloc: Allocator,
         id: u32,
+        around: Rect,
         by_id: *const Nodes,
         shown: *const Ids,
         frames: *std.AutoHashMapUnmanaged(u32, Rect),
@@ -650,13 +685,14 @@ const Cells = struct {
         const node = by_id.get(id) orelse return null;
         if (!shown.contains(id)) return null;
 
+        const own: ?Rect = if (node.bounds) |b| self.rect(b) else null;
         var children: ?Rect = null;
         for (node.children) |child| {
-            const r = try self.frameOf(alloc, child, by_id, shown, frames) orelse continue;
+            const r = try self.frameOf(alloc, child, own orelse around, by_id, shown, frames) orelse continue;
             if (!isBounded(by_id.get(child).?, by_id)) continue;
             children = if (children) |c| unionOf(c, r) else r;
         }
-        const result = if (node.bounds) |b| self.rect(b) else children orelse self.whole;
+        const result = own orelse children orelse around;
         try frames.put(alloc, id, result);
         return result;
     }
@@ -772,6 +808,15 @@ fn platformLabel(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes
 
 fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
     return node.description orelse try namesOf(alloc, node.described_by, by_id);
+}
+
+/// GTK has no way to tell AT-SPI which headers a table cell has, so those that
+/// are news come before what the program says about it.
+fn withHeaders(alloc: Allocator, headers: []const u8, description: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (headers.len == 0) return description;
+    const text = description orelse "";
+    if (text.len == 0) return headers;
+    return try std.mem.concat(alloc, u8, &.{ headers, ", ", text });
 }
 
 /// What the nodes that `labelled_by` or `described_by` lists say, or null
@@ -1297,11 +1342,37 @@ test "a node without bounds covers its children" {
     const s = testSnapshot(&nodes, 1, null);
     const whole: Rect = .{ .w = 800, .h = 600 };
     var frames: std.AutoHashMapUnmanaged(u32, Rect) = .empty;
-    _ = try Cells.init(&s, 1, whole).frameOf(alloc, 1, &tree.by_id, &tree.shown, &frames);
+    _ = try Cells.init(&s, 1, whole).frameOf(alloc, 1, whole, &tree.by_id, &tree.shown, &frames);
     const list: Rect = .{ .x = 4, .y = 8, .w = 90, .h = 60 };
     try testing.expectEqual(list, frames.get(2).?);
     try testing.expectEqual(list, frames.get(1).?);
     try testing.expectEqual(whole, frames.get(5).?);
+}
+
+test "a node without bounds in it is where the one around it is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "grid", .children = &.{ 2, 5 } },
+        .{ .id = 2, .role = "row", .bounds = .{ 0, 1, 20, 1 }, .children = &.{ 3, 4 } },
+        .{ .id = 3, .role = "gridcell" },
+        .{ .id = 4, .role = "gridcell", .children = &.{6} },
+        .{ .id = 5, .role = "row", .children = &.{7} },
+        .{ .id = 6, .role = "link", .bounds = .{ 5, 1, 2, 1 } },
+        .{ .id = 7, .role = "gridcell" },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    const s = testSnapshot(&nodes, 1, null);
+    const whole: Rect = .{ .w = 800, .h = 600 };
+    var frames: std.AutoHashMapUnmanaged(u32, Rect) = .empty;
+    _ = try Cells.init(&s, 1, whole).frameOf(alloc, 1, whole, &tree.by_id, &tree.shown, &frames);
+    try testing.expectEqual(frames.get(2).?, frames.get(3).?);
+    // What's inside comes first.
+    try testing.expectEqual(frames.get(6).?, frames.get(4).?);
+    // Nothing around these says where it is.
+    try testing.expectEqual(whole, frames.get(5).?);
+    try testing.expectEqual(whole, frames.get(7).?);
 }
 
 test "the focus is the current item, except from a text field" {
