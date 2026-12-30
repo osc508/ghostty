@@ -31,6 +31,12 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         ["listbox", "tree", "table", "grid"].contains(node.role)
     }
 
+    /// Whether this is a table with rows that have names, so that the user goes from
+    /// row to row and not from cell to cell.
+    var hasNamedRows: Bool {
+        node.isTable && rows.contains { $0.node.role == "row" && !($0.node.label ?? "").isEmpty }
+    }
+
     private var isEditableComboBox: Bool { node.role == "combobox" && node.isTextField }
 
     private var isRoot: Bool {
@@ -46,6 +52,10 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         // doesn't if this is a text field while the user is in the list. While
         // they type it has to be a combo box, or VoiceOver misses letters.
         if isEditableComboBox, presenter?.focused?.node.isItem == true { return .textField }
+        // In a table, VoiceOver outlines the cell whose column has the number of the
+        // focused row, or the whole table. In an outline it's the row, which it
+        // still calls a table row.
+        if hasNamedRows { return .outline }
         return node.platformRole.0
     }
 
@@ -128,7 +138,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         get {
             guard !node.isMenuItem else { return [] }
             let description = node.description ?? presenter?.descriptionFromOthers(of: node)
-            return [description, placeInBranch].compactMap { $0 }.filter { !$0.isEmpty }.map {
+            return [presenter?.newHeaders(of: self), description, placeInBranch].compactMap { $0 }.filter { !$0.isEmpty }.map {
                 let content = AXCustomContent(label: "", value: $0)
                 content.importance = .high
                 return content
@@ -235,6 +245,8 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         }
     }
 
+    func contains(_ row: SemanticTreeElement) -> Bool { rows.contains { $0 === row } }
+
     override func accessibilityVisibleRows() -> [Any]? { accessibilityRows() }
 
     /// The row's place among the others of its tree. Programs may nest rows, or
@@ -288,7 +300,8 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     }
 
     /// Browsers give these to a table and to each of its cells, and VoiceOver
-    /// says a cell's when the user gets to another column or row.
+    /// says a cell's when its own cursor gets to another column or row. It doesn't
+    /// when the focus does, so then they're in the custom content.
     override func accessibilityColumnHeaderUIElements() -> [Any]? {
         node.isTable ? table?.columnHeaders : table?.columnHeaders(of: self)
     }

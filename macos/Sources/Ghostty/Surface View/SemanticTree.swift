@@ -448,7 +448,10 @@ struct SemanticTable {
     private(set) var cells: [Cell] = []
     private var nextRow = 0
 
+    let id: UInt32
+
     init(_ table: SemanticTreeElement) {
+        id = table.node.id
         addRows(in: table)
     }
 
@@ -463,15 +466,23 @@ struct SemanticTable {
         cells.first { $0.row == row && $0.col == col }?.element
     }
 
+    func columnHeaders(at col: Int) -> [SemanticTreeElement] {
+        cells.filter { $0.isColumnHeader && $0.col == col }.map(\.element)
+    }
+
+    func rowHeaders(at row: Int) -> [SemanticTreeElement] {
+        cells.filter { $0.isRowHeader && $0.row == row }.map(\.element)
+    }
+
     /// A header isn't its own, so column headers have no column headers.
     func columnHeaders(of element: SemanticTreeElement) -> [SemanticTreeElement] {
         guard let cell = cell(element), !cell.isColumnHeader else { return [] }
-        return cells.filter { $0.isColumnHeader && $0.col == cell.col }.map(\.element)
+        return columnHeaders(at: cell.col)
     }
 
     func rowHeaders(of element: SemanticTreeElement) -> [SemanticTreeElement] {
         guard let cell = cell(element), !cell.isRowHeader else { return [] }
-        return cells.filter { $0.isRowHeader && $0.row == cell.row }.map(\.element)
+        return rowHeaders(at: cell.row)
     }
 
     /// Rows may be grouped. What's inside a cell, such as another table, isn't
@@ -525,6 +536,11 @@ class SemanticTreePresenter {
     private var elements: [UInt32: SemanticTreeElement] = [:]
     /// Those that something asked about since the last update.
     private var tables: [UInt32: SemanticTable] = [:]
+    /// The cell that has the focus, or had it last.
+    private var cellPlace: CellPlace?
+    /// What to say about it besides what's in it.
+    private var newHeaders: (id: UInt32, text: String)?
+    private var headerMoves = 0
     /// The nodes that aren't hidden, and aren't inside one that is.
     private var shown: Set<UInt32> = []
     private var refreshing = false
@@ -845,6 +861,7 @@ class SemanticTreePresenter {
         } ?? false
         if edited { typedAt = now() }
         suggestion = typedSuggestion(oldFocus: oldFocus, oldItem: oldItem, edited: edited, oldNodes: oldNodes)
+        updateNewHeaders()
         notify(
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
@@ -855,6 +872,60 @@ class SemanticTreePresenter {
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
         announceChanges(from: old == nil ? nil : oldText, ticked: ticked)
         announceRequests()
+    }
+
+    private struct CellPlace {
+        let table: UInt32, id: UInt32, row: Int, col: Int
+        let columnHeaders: String, rowHeaders: String
+    }
+
+    /// The headers to say with a cell that the focus moved to: the column's if
+    /// that's another one than before, the row's if that is, and both for the
+    /// first cell. VoiceOver only says them by itself when its own cursor moves.
+    func newHeaders(of element: SemanticTreeElement) -> String? {
+        newHeaders?.id == element.node.id ? newHeaders?.text : nil
+    }
+
+    private func updateNewHeaders() {
+        // What was said stays while the user is elsewhere, and coming back is
+        // like the first time.
+        guard surfaceIsFocused else { return cellPlace = nil }
+        guard let element = focused, element.node.isCell, let table = table(around: element), let cell = table.cell(element) else {
+            cellPlace = nil
+            newHeaders = nil
+            return
+        }
+        func text(_ headers: [SemanticTreeElement]) -> String {
+            headers.map { header in
+                let name = name(of: header.node)
+                return name.isEmpty ? texts([header.node.id]) : name
+            }.filter { !$0.isEmpty }.joined(separator: ", ")
+        }
+        let old = cellPlace?.table == table.id ? cellPlace : nil
+        let now = CellPlace(
+            table: table.id, id: element.node.id, row: cell.row, col: cell.col,
+            columnHeaders: text(table.columnHeaders(at: cell.col)), rowHeaders: text(table.rowHeaders(at: cell.row)))
+        cellPlace = now
+        var newColumn = true, newRow = true
+        if let old {
+            // Rows that come or go can move the cell that the focus was on.
+            let before = elements[old.id].flatMap { table.cell($0) }
+            let moved = old.id != now.id
+            newColumn = moved && (before?.col ?? old.col) != now.col || old.columnHeaders != now.columnHeaders
+            newRow = moved && (before?.row ?? old.row) != now.row || old.rowHeaders != now.rowHeaders
+            if !moved, !newColumn, !newRow { return }
+        }
+        // A header isn't its own.
+        let parts = [newColumn && !cell.isColumnHeader ? now.columnHeaders : "", newRow && !cell.isRowHeader ? now.rowHeaders : ""]
+        newHeaders = (now.id, parts.filter { !$0.isEmpty }.joined(separator: ", "))
+        // VoiceOver asks for them as the focus moves. When its own cursor comes
+        // back to the cell later on, it says the headers itself, and they would
+        // be there twice.
+        headerMoves += 1
+        later(1) { [weak self, headerMoves] in
+            guard let self, self.headerMoves == headerMoves else { return }
+            newHeaders = nil
+        }
     }
 
     private func notify(
@@ -888,6 +959,8 @@ class SemanticTreePresenter {
             }
             let selected = selection(of: now, in: nodes)
             if selection(of: before, in: oldNodes) != selected, suggestion == nil || selected != suggestion.map({ [$0.node.id] }) {
+                // VoiceOver would say the row's first cell and then the row, which has the focus.
+                if focused !== oldFocus, let row = focused, row.node.role == "row", element.hasNamedRows, element.contains(row) { continue }
                 post(element, element.hasRows ? .selectedRowsChanged : .selectedChildrenChanged, nil)
             }
         }

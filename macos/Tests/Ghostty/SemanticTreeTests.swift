@@ -405,6 +405,85 @@ struct SemanticTreeTests {
         #expect(try !element(32).isAccessibilitySelectorAllowed(#selector(SemanticTreeElement.accessibilityColumnHeaderUIElements)))
     }
 
+    @Test func aCellComesWithItsNewHeaders() throws {
+        var later: [() -> Void] = []
+        presenter.later = { later.append($1) }
+        func show(_ focus: Int, first: Int = 1, email: String = "Email") throws -> [String] {
+            let rows = [first, first + 1].map { row in
+                [node(row * 10, "row", ["children": [row * 10 + 1, row * 10 + 2, row * 10 + 3], "row": row]),
+                 node(row * 10 + 1, "rowheader", ["label": "Name \(row)"]), node(row * 10 + 2, "gridcell", ["label": "Mail \(row)"]),
+                 node(row * 10 + 3, "gridcell", ["label": "City \(row)", "description": "Capital"])]
+            }
+            try self.show([
+                node(1, "group", ["children": [2, 9]]), node(9, "button", ["label": "Close"]),
+                node(2, "grid", ["children": [3, first * 10, first * 10 + 10], "rows": 9, "cols": 3]),
+                node(3, "row", ["children": [4, 5, 6], "row": 0]), node(4, "columnheader", ["label": "Name"]),
+                // A header's text can be inside it.
+                node(5, "columnheader", ["children": [7]]), node(7, "text", ["value": email]), node(6, "columnheader", ["label": "City"])]
+                + rows.flatMap { $0 }, focus: focus)
+            return try element(UInt32(focus)).accessibilityCustomContent.map(\.value)
+        }
+        #expect(try show(12) == ["Email, Name 1"])
+        #expect(try show(13) == ["City", "Capital"])
+        #expect(try show(23) == ["Name 2", "Capital"])
+        // Nothing else has them, and they stay for a moment.
+        #expect(try element(12).accessibilityCustomContent.isEmpty)
+        #expect(try show(23) == ["Name 2", "Capital"])
+        // What's left from the cells before doesn't take them away, but then
+        // they go, and an update doesn't bring them back.
+        later.dropLast().forEach { $0() }
+        #expect(try show(23) == ["Name 2", "Capital"])
+        later.last?()
+        #expect(try show(23) == ["Capital"])
+        // A header isn't its own.
+        #expect(try show(21) == ["Name"])
+        #expect(try show(11) == [])
+        #expect(try show(5) == [])
+        // To another row and column at once, and then the header changes.
+        #expect(try show(22) == ["Name 2"])
+        #expect(try show(13) == ["City, Name 1", "Capital"])
+        #expect(try show(12) == ["Email"])
+        #expect(try show(12, email: "Address") == ["Address"])
+        // The table scrolls, and the cell that had the focus is gone.
+        #expect(try show(32, first: 3) == ["Email, Name 3"])
+        #expect(try show(42, first: 3) == ["Name 4"])
+        // Coming back is like the first time.
+        #expect(try show(9, first: 3) == [])
+        #expect(try show(42, first: 3) == ["Email, Name 4"])
+        program.isFocused = false
+        #expect(try show(42, first: 3) == ["Email, Name 4"])
+        program.isFocused = true
+        #expect(try show(43, first: 3) == ["City, Name 4", "Capital"])
+    }
+
+    @Test(arguments: [true, false]) func aTableOfNamedRowsIsAnOutline(_ named: Bool) throws {
+        func show(_ current: Int, focus: Int? = nil) throws {
+            try self.show([
+                node(1, "grid", ["children": [2, 10, 20], "rows": 3, "cols": 1]),
+                node(2, "row", ["children": [3]]), node(3, "columnheader", ["label": "Name"])]
+                + [10, 20].flatMap { id in
+                    [node(id, "row", ["children": [id + 1], "selected": id == current].merging(named ? ["label": "Row \(id)"] : [:]) { $1 }),
+                     node(id + 1, "gridcell", ["label": "Cell \(id)"])]
+                }, focus: focus ?? current)
+        }
+        try show(10)
+        #expect(try element(1).accessibilityRole() == (named ? .outline : .table))
+        #expect(try element(10).accessibilityRole() == .row)
+        #expect(try element(10).accessibilitySubrole() == .tableRow)
+        // The cells stay in the row, with their headers.
+        #expect(ids(try element(10).accessibilityChildren()) == [11])
+        #expect(ids(try element(11).accessibilityColumnHeaderUIElements()) == [3])
+        #expect(try element(1).accessibilityCell(forColumn: 0, row: 2) as? SemanticTreeElement === element(21))
+        // The focus says which row it is, so the selection doesn't have to.
+        try show(20)
+        #expect(posted(.focusedUIElementChanged, on: try element(20)))
+        #expect(posted(.selectedRowsChanged, on: try element(1)) == !named)
+        #expect(ids(try element(1).accessibilitySelectedRows()) == [20])
+        // The row with the focus stays, and another one is selected.
+        try show(10, focus: 20)
+        #expect(posted(.selectedRowsChanged, on: try element(1)))
+    }
+
     @Test func otherNodesCanDescribeAField() throws {
         let nodes = { (fields: [String: Any]) in
             [self.node(1, "group", ["children": [2, 3]]), self.node(2, "textbox", ["label": "Instructions", "value": ""].merging(fields) { $1 }),
