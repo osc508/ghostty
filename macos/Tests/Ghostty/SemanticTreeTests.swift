@@ -868,6 +868,27 @@ struct SemanticTreeTests {
         #expect(presenter.frame(of: try element(1).node) == window.convertToScreen(expected.offsetBy(dx: 0, dy: -180 / scale)))
     }
 
+    @Test func outlineRowsSayWhichOneTheyAre() throws {
+        func places(_ ids: ClosedRange<UInt32>) throws -> [[String]] {
+            try ids.map { try element($0).accessibilityCustomContent.map(\.value) }
+        }
+        // Rows inside rows, with the places that the program sends.
+        try show([node(1, "tree", ["children": [2, 5]]), node(2, "treeitem", ["pos": 1, "size": 2, "children": [3, 4]]),
+                  node(3, "treeitem", ["pos": 7, "size": 90]), node(4, "treeitem", ["pos": 8, "size": 90, "description": "modified"]),
+                  node(5, "treeitem", ["pos": 2, "size": 2])])
+        #expect(try places(2...5) == [["1 of 2"], ["7 of 90"], ["modified", "8 of 90"], ["2 of 2"]])
+        // Without them they're counted, the same way in a flat list.
+        try show([node(1, "tree", ["children": [2, 5]]), node(2, "treeitem", ["children": [3, 4]]),
+                  node(3, "treeitem"), node(4, "treeitem"), node(5, "treeitem")])
+        #expect(try places(2...5) == [["1 of 2"], ["1 of 2"], ["2 of 2"], ["2 of 2"]])
+        try show([node(1, "tree", ["children": [2, 3, 4, 5]]), node(2, "treeitem", ["level": 1]), node(3, "treeitem", ["level": 2]),
+                  node(4, "treeitem", ["level": 2]), node(5, "treeitem", ["level": 1])])
+        #expect(try places(2...5) == [["1 of 2"], ["1 of 2"], ["2 of 2"], ["2 of 2"]])
+        // VoiceOver counts the items of other lists itself.
+        try show([node(1, "listbox", ["children": [2]]), node(2, "option", ["pos": 1, "size": 2])])
+        #expect(try places(2...2) == [[]])
+    }
+
     @Test func activeDescendantsTakeTheFocusExceptFromTextFields() throws {
         let items = [node(2, "option"), node(3, "option")]
         try show([node(1, "listbox", ["children": [2, 3], "active": 3])] + items)

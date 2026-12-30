@@ -126,11 +126,13 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     /// menus it reads neither at once, so there it's in the label.
     var accessibilityCustomContent: [AXCustomContent]! {
         get {
-            guard !node.isMenuItem, let description = node.description ?? presenter?.descriptionFromOthers(of: node),
-                  !description.isEmpty else { return [] }
-            let content = AXCustomContent(label: "", value: description)
-            content.importance = .high
-            return [content]
+            guard !node.isMenuItem else { return [] }
+            let description = node.description ?? presenter?.descriptionFromOthers(of: node)
+            return [description, placeInBranch].compactMap { $0 }.filter { !$0.isEmpty }.map {
+                let content = AXCustomContent(label: "", value: $0)
+                content.importance = .high
+                return content
+            }
         }
         set {}
     }
@@ -140,6 +142,17 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     private var position: [NSAccessibility.Attribute: Int] {
         guard let pos = node.pos, let size = node.size else { return [:] }
         return [.init(rawValue: "AXARIAPosInSet"): pos, .init(rawValue: "AXARIASetSize"): size]
+    }
+
+    /// VoiceOver says which item it is of a list, but not which row of an outline,
+    /// not even if it's told with the attributes above.
+    private var placeInBranch: String? {
+        guard node.role == "treeitem", let (rows, index) = rowsAround else { return nil }
+        if let pos = node.pos, let size = node.size { return "\(pos) of \(size)" }
+        // The rows next to it, up to the ones that are less deep.
+        let before = rows[..<index].reversed().prefix { $0.level >= level }.filter { $0.level == level }.count
+        let after = rows[(index + 1)...].prefix { $0.level >= level }.filter { $0.level == level }.count
+        return "\(before + 1) of \(before + 1 + after)"
     }
 
     override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
