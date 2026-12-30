@@ -870,7 +870,8 @@ class SemanticTreePresenter {
         if let focus = focused, focus === oldFocus, let before = oldNodes[focus.node.id], !focus.node.hasSameState(as: before) { spokeAt = now() }
         announceRenames()
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
-        announceChanges(from: old == nil ? nil : oldText, ticked: ticked)
+        let opening = focused.flatMap { $0 === oldFocus ? openingWord(for: $0.node, before: oldNodes[$0.node.id]) : nil }
+        announceChanges(from: old == nil ? nil : oldText, ticked: ticked, opening: opening)
         announceRequests()
     }
 
@@ -954,8 +955,9 @@ class SemanticTreePresenter {
             if before.platformLabel != now.platformLabel { post(element, .titleChanged, nil) }
             if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
             if before.sel != now.sel, now.hasCaret { post(element, .selectedTextChanged, nil) }
-            if before.expanded != now.expanded, let expanded = now.expanded, now.role == "treeitem" || now.role == "row" {
-                post(element, expanded ? .rowExpanded : .rowCollapsed, nil)
+            if before.expanded != now.expanded, let expanded = now.expanded {
+                let isRow = now.role == "treeitem" || now.role == "row"
+                post(element, !isRow ? .expandedChanged : expanded ? .rowExpanded : .rowCollapsed, nil)
             }
             let selected = selection(of: now, in: nodes)
             if selection(of: before, in: oldNodes) != selected, suggestion == nil || selected != suggestion.map({ [$0.node.id] }) {
@@ -1181,10 +1183,19 @@ class SemanticTreePresenter {
     /// Announce live regions that say something new. What was already there
     /// when the program appeared isn't news, unless it's an alert. `ticked` is
     /// whether the focused element was checked or unchecked at the same time.
-    private func announceChanges(from old: [UInt32: String]?, ticked: Bool) {
+    private func announceChanges(from old: [UInt32: String]?, ticked: Bool, opening: String?) {
+        // Of two announcements at once, VoiceOver only says the last. So what the
+        // focused control did goes into the same one as what the program says.
+        var opening = opening
+        defer { if let opening { announce(opening, assertive: false) } }
         for (id, text) in liveText().sorted(by: { $0.key < $1.key }) where !text.isEmpty {
             let assertive = elements[id]?.node.liveness == .assertive
             if let old { if old[id] == text { continue } } else if !assertive { continue }
+            if let word = opening {
+                opening = nil
+                announce("\(word), \(text)", assertive: assertive)
+                continue
+            }
             guard ticked, !assertive else {
                 announce(text, assertive: assertive)
                 continue
@@ -1196,6 +1207,15 @@ class SemanticTreePresenter {
                 announce(text, assertive: false)
             }
         }
+    }
+
+    /// VoiceOver says by itself that a row opens or closes, but nothing for a
+    /// button, not even with the notification that it gets from browsers. In a text
+    /// field with a list, this would talk over what the user types.
+    private func openingWord(for node: Ghostty.SemanticTree.Node, before old: Ghostty.SemanticTree.Node?) -> String? {
+        guard let expanded = node.expanded, let before = old?.expanded, before != expanded,
+              !node.isTextField, node.role != "treeitem", node.role != "row" else { return nil }
+        return SemanticWords.state(expanded ? "expanded" : "collapsed")
     }
 
     private func announceRequests() {
@@ -1214,4 +1234,25 @@ class SemanticTreePresenter {
         let priority: NSAccessibilityPriorityLevel = assertive ? .high : .medium
         post(window, .announcementRequested, [.announcement: text, .priority: priority.rawValue])
     }
+}
+
+/// The words that VoiceOver itself uses for a state, in the user's language.
+enum SemanticWords {
+    private static let all: [String: String] = {
+        // Nothing depends on this file: without it, the words are in English.
+        guard let url = Bundle(path: "/System/Library/PrivateFrameworks/ScreenReader.framework")?
+            .url(forResource: "SCRGeneral", withExtension: "loctable"),
+              let languages = NSDictionary(contentsOf: url) as? [String: Any],
+              let language = Bundle.preferredLocalizations(from: languages.keys.sorted(), forPreferences: Locale.preferredLanguages).first
+        else { return [:] }
+        return (languages[language] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+    }()
+
+    static func state(_ english: String) -> String { all[english] ?? english }
+}
+
+extension NSAccessibility.Notification {
+    /// A control other than a row opened or closed what it belongs to. AppKit has
+    /// no name for this one. It's `kAXExpandedChangedNotification` in AXWebConstants.h.
+    static let expandedChanged = NSAccessibility.Notification(rawValue: "AXExpandedChanged")
 }

@@ -1074,6 +1074,89 @@ struct SemanticTreeTests {
         #expect(try element(1).accessibilitySelectedChildren()?.isEmpty == true)
     }
 
+    /// VoiceOver doesn't look again at a button that has the focus unless it's told to.
+    @Test(arguments: ["button", "combobox", "link"]) func openingAndClosingIsReported(_ role: String) throws {
+        func details(open: Bool?) throws {
+            var control: [String: Any] = ["label": "Details"]
+            control["expanded"] = open
+            try show([node(1, "group", ["children": open == true ? [2, 3] : [2]]), node(2, role, control)]
+                + (open == true ? [node(3, "text", ["label": "24 tests passed"])] : []), focus: 2)
+        }
+        func isReported() throws -> Bool { posted(.expandedChanged, on: try element(2)) }
+
+        try details(open: false)
+        #expect(try !isReported())
+        for open in [true, false] {
+            try details(open: open)
+            #expect(try isReported())
+            #expect(try element(2).isAccessibilityExpanded() == open)
+            // Only rows are reported as rows, and the focus hasn't moved.
+            #expect(try !posted(.rowExpanded, on: element(2)) && !posted(.rowCollapsed, on: element(2)))
+            #expect(try !posted(.focusedUIElementChanged, on: element(2)))
+            try details(open: open)
+            #expect(try !isReported())
+        }
+        // A control that no longer opens anything hasn't closed.
+        try details(open: nil)
+        #expect(try !isReported())
+    }
+
+    /// Without this, VoiceOver says nothing.
+    @Test func openingAndClosingIsSaid() throws {
+        let words = [true: SemanticWords.state("expanded"), false: SemanticWords.state("collapsed")]
+        func said(_ role: String, _ open: Bool?, focus: Int = 2, status: String = "Ready", _ fields: [String: Any] = [:]) throws -> [String] {
+            var control: [String: Any] = ["label": "Details"]
+            control["expanded"] = open
+            try show([node(1, "group", ["children": [2, 3, 4]]), node(2, role, control.merging(fields) { $1 }), node(3, "button", ["label": "Other"]),
+                      node(4, "status", ["label": status])], focus: focus)
+            return program.announced
+        }
+        for role in ["button", "link"] {
+            #expect(try said(role, false).filter(words.values.contains) == [])
+            #expect(try said(role, true) == [words[true]!])
+            #expect(try said(role, true) == [])
+            // VoiceOver only says the last of two, so what the program says is in the same one.
+            #expect(try said(role, false, status: "Closed") == [words[false]! + ", Closed"])
+            // It only just became a button that opens something, or it no longer is.
+            #expect(try said(role, nil, status: "Closed") == [])
+            #expect(try said(role, true, status: "Closed") == [])
+        }
+        // Not one that the user isn't at. If the focus comes at the same time,
+        // VoiceOver says the state with the button.
+        #expect(try said("button", false, focus: 3).filter(words.values.contains) == [])
+        #expect(try said("button", true, focus: 3) == [])
+        #expect(try said("button", false, focus: 2) == [])
+        #expect(program.interrupted == [])
+        // VoiceOver says this itself, or the user is typing.
+        for (role, fields) in [("treeitem", [:]), ("row", [:]), ("combobox", ["value": "b"])] as [(String, [String: Any])] {
+            #expect(try said(role, false, fields).filter(words.values.contains) == [])
+            #expect(try said(role, true, fields) == [])
+        }
+    }
+
+    @Test func rowsOpenAndCloseAsRows() throws {
+        for role in ["treeitem", "row"] {
+            for open in [false, true, false] {
+                try show([node(1, "tree", ["children": [2]]), node(2, role, ["label": "src", "expanded": open])], focus: 2)
+                #expect(try !posted(.expandedChanged, on: element(2)))
+            }
+            #expect(try posted(.rowCollapsed, on: element(2)))
+        }
+    }
+
+    @Test func otherChangesToAComboBoxAreNotOpeningIt() throws {
+        for open in [false, true] {
+            for fields in [["value": ""], ["value": "b"], ["value": "b", "active": 4], ["value": "b", "label": "Fruit"]] as [[String: Any]] {
+                try show([
+                    node(1, "group", ["children": [2, 3]]),
+                    node(2, "combobox", ["label": "Search", "expanded": open, "controls": [3]].merging(fields) { $1 }),
+                    node(3, "listbox", ["children": [4]]), node(4, "option", ["label": "Banana"])], focus: 2)
+                let opened = open && fields["value"] as? String == ""
+                #expect(try posted(.expandedChanged, on: element(2)) == opened)
+            }
+        }
+    }
+
     @Test func everyRoleInTheSpecIsMapped() {
         let roles = """
         region heading text separator toolbar document log status alert timer image note code terminal \
