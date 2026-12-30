@@ -227,6 +227,7 @@ extension Ghostty {
         private(set) lazy var semanticTree = SemanticTreePresenter(view: self, source: .init(
             tree: { [weak self] in self?.surfaceModel?.semanticTree() },
             cells: { [weak self] in self?.surfaceModel?.semanticTreeText(of: $0) },
+            scrollbar: { [weak self] in self?.scrollbar },
             announcements: { [weak self] in self?.surfaceModel?.takeSemanticTreeAnnouncements() },
             setWanted: { [weak self] in self?.surfaceModel?.setSemanticTreeWanted($0) },
             perform: { [weak self] in self?.surfaceModel?.performSemanticTreeAction($1, on: $0) ?? false },

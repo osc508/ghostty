@@ -602,6 +602,8 @@ class SemanticTreePresenter {
         var tree: () -> Data?
         /// The text in the cells of a node.
         var cells: (UInt32) -> Data?
+        /// Which part of the text the user has scrolled to.
+        var scrollbar: () -> Ghostty.Action.Scrollbar?
         var announcements: () -> Data?
         var setWanted: (Bool) -> Void
         var perform: (UInt32, Data) -> Bool
@@ -841,7 +843,16 @@ class SemanticTreePresenter {
         return window.convertToScreen(view.convert(rect, to: nil))
     }
 
+    /// Where some cells of the program's screen are. While the user is scrolled
+    /// back, that's further down, and what's out of view then is nowhere.
     private func localFrame(col: Int, row: Int, cols: Int, rows: Int, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
+        var row = row, rows = rows
+        if let scrollbar = source.scrollbar(), scrollbar.rowsBack > 0 {
+            let top = max(0, row + scrollbar.rowsBack)
+            let bottom = min(Int(scrollbar.len), row + rows + scrollbar.rowsBack)
+            guard top < bottom else { return .zero }
+            (row, rows) = (top, bottom - top)
+        }
         let size = view.convertFromBacking(NSSize(
             width: Double(cols) * grid.cellWidth,
             height: Double(rows) * grid.cellHeight))
@@ -860,11 +871,13 @@ class SemanticTreePresenter {
             let top = snapshot.tree.region.map { grid.cursorRow - $0.above } ?? 0
             return localFrame(col: bounds[0], row: bounds[1] + top, cols: bounds[2], rows: bounds[3], grid: grid, in: view)
         }
-        let frames = children(of: node).filter { $0.node.bounds != nil }.map { localFrame(of: $0.node) }
-        guard let first = frames.first else {
+        let placed = children(of: node).filter { $0.node.bounds != nil }
+        guard !placed.isEmpty else {
             return boundsAround(node).map { localFrame(of: $0) } ?? view.bounds
         }
-        return frames.dropFirst().reduce(first) { $0.union($1) }
+        // Those that are out of view aren't in the corner.
+        let frames = placed.map { localFrame(of: $0.node) }.filter { !$0.isEmpty }
+        return frames.dropFirst().reduce(frames.first ?? .zero) { $0.union($1) }
     }
 
     /// The nearest node around this one that says where it is. A table's row often

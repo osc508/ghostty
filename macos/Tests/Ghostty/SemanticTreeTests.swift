@@ -1,5 +1,6 @@
 import AppKit
 @testable import Ghostty
+import GhosttyKit
 import Testing
 
 @MainActor
@@ -11,6 +12,7 @@ struct SemanticTreeTests {
         /// What's on the screen where a node is.
         var cells: [UInt32: String] = [:]
         var cellReads = 0
+        var scrollbar: Ghostty.Action.Scrollbar?
         var accepts = #"{"numeric":true,"text":true}"#
         var performed: [(UInt32, String)] = []
         var posted: [(AnyObject, NSAccessibility.Notification)] = []
@@ -41,6 +43,7 @@ struct SemanticTreeTests {
                 program.cellReads += 1
                 return program.cells[id].map { Data($0.utf8) }
             },
+            scrollbar: { program.scrollbar },
             announcements: { program.announcements.map { Data($0.utf8) } },
             setWanted: { _ in },
             perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
@@ -1440,6 +1443,53 @@ struct SemanticTreeTests {
         #expect(shell.accessibilityFrame(for: NSRange(location: 4, length: 1)) == frame(9, 3, 1))
         #expect(shell.accessibilityFrame(for: NSRange(location: 12, length: 0)) == frame(5, 5, 1))
         #expect(shell.accessibilityFrame() == frame(5, 3, 20, 3))
+    }
+
+    @Test func placesFollowTheTextWhenTheUserScrollsBack() throws {
+        // Three rows of a pane at the bottom of a screen with ten rows, and a button above it.
+        program.cells = [2: try cells("one\ntwo\nsix", caret: 0, col: 5, row: 7)]
+        try show([
+            node(1, "group", ["children": [2, 3, 4]]), node(2, "terminal", ["label": "Shell", "bounds": [5, 7, 20, 3]]),
+            node(3, "button", ["label": "Close", "bounds": [0, 0, 7, 1]]), node(4, "group", ["children": [5, 6]]),
+            node(5, "button", ["label": "Up", "bounds": [0, 2, 7, 1]]), node(6, "button", ["label": "Down", "bounds": [0, 9, 7, 1]])], focus: 2)
+        let shell = try element(2), close = try element(3), both = try element(4)
+        func scroll(_ back: UInt64) {
+            program.scrollbar = .init(c: ghostty_action_scrollbar_s(total: 100, offset: 90 - back, len: 10))
+        }
+        let scale = view.convertToBacking(NSSize(width: 1, height: 1)).width
+        func frame(_ col: Int, _ row: Int, _ cols: Int, _ rows: Int = 1) -> NSRect {
+            window.convertToScreen(NSRect(
+                x: Double(4 + col * 10) / scale, y: 600 - Double(2 + (row + rows) * 20) / scale,
+                width: Double(cols * 10) / scale, height: Double(rows * 20) / scale))
+        }
+        func line(_ line: Int) -> NSRect { shell.accessibilityFrame(for: NSRange(location: line * 4, length: 3)) }
+
+        for scrolled in [false, true] {
+            if scrolled { scroll(0) }
+            #expect(shell.accessibilityFrame() == frame(5, 7, 20, 3) && close.accessibilityFrame() == frame(0, 0, 7))
+            #expect(line(0) == frame(5, 7, 3) && line(2) == frame(5, 9, 3))
+        }
+
+        // Its first two rows are still in view, a row further down. The text is the same.
+        scroll(1)
+        #expect(shell.accessibilityFrame() == frame(5, 8, 20, 2) && close.accessibilityFrame() == frame(0, 1, 7))
+        #expect(line(0) == frame(5, 8, 3) && line(1) == frame(5, 9, 3) && line(2).isEmpty)
+        #expect(shell.accessibilityFrame(for: NSRange(location: 0, length: 11)) == frame(5, 8, 3, 2))
+        #expect(both.accessibilityFrame() == frame(0, 3, 7))
+        #expect(shell.accessibilityValue() as? String == "one\ntwo\nsix")
+        #expect(presenter.hitTest(NSPoint(x: line(0).midX, y: line(0).midY)) === shell)
+        #expect(presenter.hitTest(NSPoint(x: frame(5, 7, 1).midX, y: frame(5, 7, 1).midY)) !== shell)
+
+        // Now all of it is out of view, and there's other text where it was.
+        scroll(3)
+        #expect(shell.accessibilityFrame().isEmpty && line(0).isEmpty && line(1).isEmpty && line(2).isEmpty)
+        #expect(shell.accessibilityFrame(for: shell.accessibilitySelectedTextRange()).isEmpty)
+        #expect(close.accessibilityFrame() == frame(0, 3, 7))
+        scroll(50)
+        #expect(close.accessibilityFrame().isEmpty && both.accessibilityFrame().isEmpty)
+
+        scroll(0)
+        #expect(line(2) == frame(5, 9, 3))
     }
 
     @Test func changesInCellsArePosted() throws {
