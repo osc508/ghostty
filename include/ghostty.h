@@ -1024,6 +1024,7 @@ typedef enum {
   GHOSTTY_ACTION_CLOSE_WINDOW,
   GHOSTTY_ACTION_RING_BELL,
   GHOSTTY_ACTION_SELECTION_CHANGED,
+  GHOSTTY_ACTION_ACCESSIBILITY_CHANGED,
   GHOSTTY_ACTION_UNDO,
   GHOSTTY_ACTION_REDO,
   GHOSTTY_ACTION_CHECK_FOR_UPDATES,
@@ -1222,6 +1223,7 @@ GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
 GHOSTTY_API void ghostty_surface_set_semantic_tree_wanted(ghostty_surface_t, bool);
 GHOSTTY_API ghostty_string_s ghostty_surface_semantic_tree(ghostty_surface_t);
+GHOSTTY_API ghostty_string_s ghostty_surface_semantic_tree_text(ghostty_surface_t, uint32_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_semantic_tree_announcements(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_semantic_tree_action(ghostty_surface_t,
                                                       uint32_t,

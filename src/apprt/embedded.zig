@@ -2188,6 +2188,25 @@ pub const CAPI = struct {
         return try std.json.Stringify.valueAlloc(global.alloc(), snapshot, .{});
     }
 
+    /// The text of the cells of a `terminal` node in the program's OSC 508
+    /// tree as JSON, or an empty string if it has none. From the first call
+    /// on, the surface sends the `accessibility_changed` action when it may
+    /// have changed. Free it with ghostty_string_free.
+    export fn ghostty_surface_semantic_tree_text(surface: *Surface, node: u32) String {
+        const json = semanticTreeTextJson(&surface.core_surface, node) catch |err| {
+            log.warn("error reading the text of a semantic tree node err={}", .{err});
+            return .empty;
+        };
+        return .fromSlice(json orelse return .empty);
+    }
+
+    fn semanticTreeTextJson(core_surface: *CoreSurface, node: u32) !?[]u8 {
+        var arena: std.heap.ArenaAllocator = .init(global.alloc());
+        defer arena.deinit();
+        const text = try core_surface.semanticTreeText(arena.allocator(), node) orelse return null;
+        return try std.json.Stringify.valueAlloc(global.alloc(), text, .{});
+    }
+
     /// Take what the program wants announced, as a JSON array, or an empty
     /// string if there's nothing. Free it with ghostty_string_free.
     export fn ghostty_surface_semantic_tree_announcements(surface: *Surface) String {

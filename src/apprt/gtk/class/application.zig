@@ -787,6 +787,9 @@ pub const Application = extern struct {
             // GTK has no accessibility consumer for this yet.
             .selection_changed => {},
 
+            // GTK checks for changes itself, when it paints a frame.
+            .accessibility_changed => {},
+
             .semantic_tree_changed => Action.semanticTreeChanged(target),
 
             .scrollbar => Action.scrollbar(target, value),

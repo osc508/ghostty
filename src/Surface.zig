@@ -24,6 +24,7 @@ const global = @import("global.zig");
 const oni = @import("oniguruma");
 const simd = @import("simd/main.zig");
 const crash = @import("crash/main.zig");
+const a11y = @import("a11y/main.zig");
 const unicode = @import("unicode/main.zig");
 const rendererpkg = @import("renderer.zig");
 const termio = @import("termio.zig");
@@ -1189,6 +1190,16 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         .selection_scroll_tick => |active| {
             self.selection_scroll_active = active;
             try self.selectionScrollTick();
+        },
+
+        .accessibility_changed => {
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .accessibility_changed,
+                {},
+            ) catch |err| {
+                log.warn("apprt failed accessibility_changed notification err={}", .{err});
+            };
         },
 
         .semantic_tree_changed => {
@@ -6789,6 +6800,57 @@ pub fn semanticTreeSnapshot(self: *Surface, arena: Allocator) !?SemanticTreeSnap
             .cell_height = self.size.cell.height,
             .cursor_row = self.io.terminal.screens.active.cursor.y,
         },
+    };
+}
+
+/// The text of the cells that a node of a program's OSC 508 tree covers.
+pub const SemanticTreeText = struct {
+    /// One line per row, without the spaces at the end.
+    text: []const u8,
+    /// How many columns each codepoint of the text covers, as digits.
+    widths: []const u8,
+    /// The codepoint that the cursor is on, or null if it's elsewhere.
+    caret: ?usize,
+    /// The cell of the screen that the text starts in.
+    col: usize,
+    row: usize,
+};
+
+/// What's in the cells of a `terminal` node, or null if there's no such node
+/// or it isn't on the screen. Everything in the result is allocated with
+/// `arena`. From the first call on, the surface sends `accessibility_changed`
+/// when this may have changed.
+pub fn semanticTreeText(self: *Surface, arena: Allocator, id: u32) Allocator.Error!?SemanticTreeText {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    self.renderer_state.accessibility_active = true;
+
+    const session = &self.io.terminal_stream.handler.semantic_tree.session;
+    const tree = if (session.tree) |*v| v else return null;
+    const node = tree.get(id) orelse return null;
+    if (!std.mem.eql(u8, node.role, "terminal")) return null;
+
+    const screen = self.io.terminal.screens.active;
+    const cols = screen.pages.cols;
+    const rows = screen.pages.rows;
+    const area = a11y.text.Area.clip(
+        // A tree without bounds has to work too, so then it's all of the
+        // cells that the program has.
+        node.bounds orelse .{ 0, 0, cols, if (tree.region) |r| @intCast(r.rows) else rows },
+        if (tree.region) |r| @as(i64, screen.cursor.y) - r.above() else 0,
+        cols,
+        rows,
+    ) orelse return null;
+
+    var snap: a11y.text.Snapshot = .{};
+    const has_cursor = try a11y.text.buildArea(arena, &snap, screen, area);
+    for (snap.widths.items) |*w| w.* += '0';
+    return .{
+        .text = snap.text.items,
+        .widths = snap.widths.items,
+        .caret = if (has_cursor) snap.caret else null,
+        .col = area.col,
+        .row = area.row,
     };
 }
 

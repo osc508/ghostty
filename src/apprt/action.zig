@@ -306,6 +306,11 @@ pub const Action = union(Key) {
     /// current selection itself; this carries no payload.
     selection_changed,
 
+    /// Called when the text or the cursor that accessibility clients read
+    /// may have changed. Only sent once the apprt has read them, with
+    /// `ghostty_surface_semantic_tree_text`; this carries no payload.
+    accessibility_changed,
+
     /// Undo the last action. See the "undo" keybinding for more
     /// details on what can and cannot be undone.
     undo,
@@ -428,6 +433,7 @@ pub const Action = union(Key) {
         close_window,
         ring_bell,
         selection_changed,
+        accessibility_changed,
         undo,
         redo,
         check_for_updates,

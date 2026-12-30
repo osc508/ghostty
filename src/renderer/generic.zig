@@ -152,6 +152,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         scrollbar: terminal.Scrollbar,
         scrollbar_dirty: bool,
 
+        /// Whether the surface still has to be told that the screen or the
+        /// cursor changed, and where the cursor was in the last frame. Only
+        /// used while `renderer.State.accessibility_active` is set.
+        accessibility_dirty: bool = false,
+        accessibility_cursor: terminal.Coordinate = .{},
+
         /// Tracks the last bottom-right pin of the screen to detect new output.
         /// When the final line changes (node or y differs), new content was added.
         /// Used for scroll-to-bottom on output feature.
@@ -1492,6 +1498,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.terminal.flags.search_viewport_dirty = true;
                 }
 
+                // Accessibility clients follow the cursor even when it is
+                // hidden, since programs hide it and still move it to
+                // their current item. That isn't part of our dirty state.
+                if (state.accessibility_active) {
+                    const cursor = self.terminal_state.cursor.active;
+                    if (self.terminal_state.dirty != .false or
+                        !std.meta.eql(cursor, self.accessibility_cursor))
+                    {
+                        self.accessibility_cursor = cursor;
+                        self.accessibility_dirty = true;
+                    }
+                }
+
                 // Get our scrollbar out of the terminal. We synchronize
                 // the scrollbar read with frame data updates because this
                 // naturally limits the number of calls to this method (it
@@ -1560,6 +1579,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .overlay_features = overlay_features,
                 };
             };
+
+            // If the mailbox is full, we try again on the next frame.
+            if (self.accessibility_dirty) {
+                if (self.surface_mailbox.push(
+                    .accessibility_changed,
+                    .instant,
+                ) > 0) self.accessibility_dirty = false;
+            }
 
             // Outside the critical area, complete the update we began
             // within it. This must be done before anything reads the
