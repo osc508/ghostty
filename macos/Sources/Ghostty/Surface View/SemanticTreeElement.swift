@@ -112,7 +112,9 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         position[attribute] ?? super.accessibilityAttributeValue(attribute)
     }
-    override func accessibilityPlaceholderValue() -> String? { node.placeholder }
+    /// VoiceOver reads this beside the text, although it's only there to see in an
+    /// empty field.
+    override func accessibilityPlaceholderValue() -> String? { (node.value ?? "").isEmpty ? node.placeholder : nil }
     override func isAccessibilityEnabled() -> Bool { !node.disabled }
     override func isAccessibilityRequired() -> Bool { node.required }
     override func accessibilityMinValue() -> Any? { node.min.map(NSNumber.init(value:)) }
@@ -313,10 +315,13 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     /// The old way to ask, which is the one that assistive technology's
     /// questions go through. It says yes to everything otherwise, and VoiceOver
     /// then calls a text that can only be read "edit text".
+    /// The user can type in a text field even if the program doesn't let assistive
+    /// technology change its text or its caret. As in browsers, both count as
+    /// settable then, or VoiceOver says nothing when the caret moves.
     override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
         switch attribute {
-        case .value: return accepts("set_value")
-        case .selectedTextRange: return accepts("set_selection")
+        case .value: return accepts("set_value") || node.isEditable
+        case .selectedTextRange: return accepts("set_selection") || node.isEditable
         default: return super.accessibilityIsAttributeSettable(attribute)
         }
     }

@@ -132,6 +132,11 @@ extension Ghostty.SemanticTree.Node {
         role == "textbox" || role == "searchbox" || (role == "combobox" && (value != nil || sel != nil) && !readonly)
     }
 
+    /// Whether it's a field to type in, and nothing else. In a combo box, VoiceOver
+    /// says the name of the field instead of the item that the user gets to if its
+    /// text can be set.
+    var isEditable: Bool { isTextField && role != "combobox" && !readonly && !disabled }
+
     /// Whether there's text with a caret to follow. Programs that show a text to
     /// read or edit, rather than a field, say where the caret is in it.
     var hasCaret: Bool {

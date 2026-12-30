@@ -771,6 +771,36 @@ struct SemanticTreeTests {
         #expect(json?["data"] as? [String: Int] == ["anchor": 2, "focus": 4])
     }
 
+    @Test func fieldsToTypeInAreSettable() throws {
+        func settable(_ role: String, _ fields: [String: Any]) throws -> [Bool] {
+            try show([node(1, role, ["value": "text", "sel": ["anchor": 0, "focus": 0]].merging(fields) { $1 })])
+            return try [NSAccessibility.Attribute.value, .selectedTextRange].map { try element(1).accessibilityIsAttributeSettable($0) }
+        }
+        #expect(try settable("textbox", [:]) == [true, true])
+        #expect(try settable("searchbox", [:]) == [true, true])
+        #expect(try settable("combobox", [:]) == [false, false])
+        #expect(try settable("textbox", ["readonly": true]) == [false, false])
+        #expect(try settable("textbox", ["disabled": true]) == [false, false])
+        #expect(try settable("document", [:]) == [false, false])
+        #expect(try settable("textbox", ["readonly": true, "actions": ["set_selection"]]) == [false, true])
+        // The program still only gets the actions that it asked for.
+        try show([node(1, "textbox", ["value": "text", "sel": ["anchor": 0, "focus": 0]])])
+        try element(1).setAccessibilitySelectedTextRange(NSRange(location: 2, length: 0))
+        try element(1).setAccessibilityValue("other")
+        #expect(program.performed.isEmpty)
+    }
+
+    @Test func placeholdersAreForEmptyFields() throws {
+        func placeholder(_ fields: [String: Any]) throws -> String? {
+            try show([node(1, "textbox", ["placeholder": "Optional"].merging(fields) { $1 })])
+            return try element(1).accessibilityPlaceholderValue()
+        }
+        #expect(try placeholder([:]) == "Optional")
+        #expect(try placeholder(["value": ""]) == "Optional")
+        #expect(try placeholder(["value": "Text"]) == nil)
+        #expect(try placeholder(["value": "hunter2", "protected": true]) == nil)
+    }
+
     @Test func passwordsAreNotRead() throws {
         try show([node(1, "textbox", ["protected": true, "value": "hunter2"])])
         #expect(try element(1).accessibilitySubrole() == .secureTextField)
