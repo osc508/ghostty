@@ -335,6 +335,59 @@ struct SemanticTreeTests {
         #expect(posted(.elementBusyChanged, on: list) && !posted(.elementBusyChanged, on: field))
     }
 
+    /// VoiceOver heeds neither the attributes nor the notifications, so the words are
+    /// in the content, and are announced for the element that the user is in.
+    @Test func errorsAndBusyStatesAreSaid() throws {
+        let (invalid, busy) = (SemanticWords.invalid, SemanticWords.busy)
+        func show(_ fields: [String: Any] = [:], alert: String? = nil, focus: Int = 2) throws -> [String] {
+            try self.show([node(1, "group", ["children": alert == nil ? [2, 3] : [2, 3, 4]]),
+                      node(2, "textbox", ["label": "Port", "description": "A number"].merging(fields) { $1 }),
+                      node(3, "textbox", ["label": "Host", "invalid": true])]
+                + (alert.map { [node(4, "alert", ["label": $0])] } ?? []), focus: focus)
+            return program.announced
+        }
+        func content(_ id: UInt32 = 2) throws -> [String] { try element(id).accessibilityCustomContent.map(\.value) }
+        let both: [String: Any] = ["invalid": true, "busy": true]
+
+        #expect(!invalid.isEmpty && !busy.isEmpty)
+        _ = try show()
+        #expect(try content() == ["A number"] && content(3) == [invalid])
+        #expect(try show(both) == ["\(invalid), \(busy)"])
+        #expect(try content() == [invalid, busy, "A number"])
+        // Nothing is said when it ends.
+        #expect(try show() == [])
+        #expect(try content() == ["A number"])
+        #expect(try show(["invalid": true]) == [invalid])
+        // It's said once.
+        #expect(try show(["invalid": true]) == [])
+        #expect(try show(both) == [busy])
+        #expect(try show() == [])
+        // Of two announcements at once, VoiceOver only says the last.
+        #expect(try show(["invalid": true], alert: "Not a port") == ["\(invalid), Not a port"])
+        // Where the focus moves to, the content says it.
+        #expect(try show(focus: 3) == [])
+    }
+
+    /// The website's Form With Errors example: Return
+    /// finds two errors, a status counts them, and the focus stays on the first.
+    @Test func anErrorAndAStatusAreOneAnnouncement() throws {
+        func show(_ status: String, server: String? = nil, password: String? = nil) throws {
+            func field(_ id: Int, _ label: String, _ error: String?) -> [String: Any] {
+                node(id, "textbox", ["label": label, "value": "", "required": true, "invalid": error != nil, "description": error ?? NSNull()])
+            }
+            try self.show([node(1, "group", ["children": [2, 3, 4]]), field(2, "Server", server), field(3, "Password", password),
+                      node(4, "status", ["label": status])], focus: 2)
+        }
+        try show("Not connected")
+        try show("Not connected: 2 to fix", server: "Enter a server", password: "Enter a password")
+        #expect(program.announced == ["\(SemanticWords.invalid), Not connected: 2 to fix"])
+        #expect(program.interrupted == [])
+        for id: UInt32 in [2, 3] { #expect(try posted(.invalidStatusChanged, on: element(id))) }
+        // A second error elsewhere isn't about the field that the user is in.
+        try show("Not connected: 1 to fix", password: "Enter a password")
+        #expect(program.announced == ["Not connected: 1 to fix"])
+    }
+
     @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {
         let nodes = [
             node(1, "group", ["children": [2, 3]]),

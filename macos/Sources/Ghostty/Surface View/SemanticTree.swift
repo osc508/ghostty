@@ -891,7 +891,12 @@ class SemanticTreePresenter {
         if let focus = focused, focus === oldFocus, let before = oldNodes[focus.node.id], !focus.node.hasSameState(as: before) { spokeAt = now() }
         announceRenames()
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
-        let opening = focused.flatMap { $0 === oldFocus ? openingWord(for: $0.node, before: oldNodes[$0.node.id]) : nil }
+        let opening = focused.flatMap { focus -> String? in
+            guard focus === oldFocus, let before = oldNodes[focus.node.id] else { return nil }
+            // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
+            let words = [openingWord(for: focus.node, before: before)].compactMap { $0 } + SemanticWords.problems(of: focus.node, since: before)
+            return words.isEmpty ? nil : words.joined(separator: ", ")
+        }
         announceChanges(from: old == nil ? nil : oldText, moved: moved, ticked: ticked, opening: opening)
         announceRequests()
     }
@@ -1295,17 +1300,26 @@ class SemanticTreePresenter {
 
 /// The words that VoiceOver itself uses for a state, in the user's language.
 enum SemanticWords {
-    private static let all: [String: String] = {
-        // Nothing depends on this file: without it, the words are in English.
+    private static let general = words(in: "SCRGeneral")
+    static let invalid = general["invalidStatusGeneral"] ?? "invalid data"
+    static let busy = words(in: "SCRBusyIndicator")["busy"] ?? "busy"
+
+    static func state(_ english: String) -> String { general[english] ?? english }
+
+    /// What is invalid or busy in a node, and wasn't yet in the old one if there is one.
+    static func problems(of node: Ghostty.SemanticTree.Node, since old: Ghostty.SemanticTree.Node? = nil) -> [String] {
+        [node.invalid && old?.invalid != true ? invalid : nil, node.busy && old?.busy != true ? busy : nil].compactMap { $0 }
+    }
+
+    private static func words(in table: String) -> [String: String] {
+        // Nothing depends on these files: without them, the words are in English.
         guard let url = Bundle(path: "/System/Library/PrivateFrameworks/ScreenReader.framework")?
-            .url(forResource: "SCRGeneral", withExtension: "loctable"),
+            .url(forResource: table, withExtension: "loctable"),
               let languages = NSDictionary(contentsOf: url) as? [String: Any],
               let language = Bundle.preferredLocalizations(from: languages.keys.sorted(), forPreferences: Locale.preferredLanguages).first
         else { return [:] }
         return (languages[language] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
-    }()
-
-    static func state(_ english: String) -> String { all[english] ?? english }
+    }
 }
 
 extension NSAccessibility.Notification {
