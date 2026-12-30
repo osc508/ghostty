@@ -337,6 +337,12 @@ struct SemanticTreeTests {
             #expect(try element(4).accessibilityParent() as? SemanticTreeElement === element(1))
             #expect(try element(4).accessibilityDisclosedByRow() as? SemanticTreeElement === element(3))
             #expect(try [2, 3, 4, 7].map { try element($0).accessibilityDisclosureLevel() } == [0, 1, 2, 0])
+            // The program doesn't say how deep they are, but VoiceOver can still ask.
+            for selector in [#selector(SemanticTreeElement.accessibilityDisclosureLevel), #selector(SemanticTreeElement.accessibilityDisclosedRows),
+                             #selector(SemanticTreeElement.accessibilityDisclosedByRow)] {
+                #expect(try element(4).isAccessibilitySelectorAllowed(selector))
+                #expect(try !element(8).isAccessibilitySelectorAllowed(selector))
+            }
             #expect(try [2, 3, 4, 5, 6, 7].map { try element($0).accessibilityIndex() } == [0, 1, 2, 3, 4, 5])
 
             // The outline's selection changes, and not the folder's.

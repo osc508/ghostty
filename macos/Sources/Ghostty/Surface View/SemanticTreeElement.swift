@@ -439,7 +439,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         case #selector(setAccessibilitySelected(_:)): return false
         case #selector(accessibilityDisclosureLevel), #selector(accessibilityDisclosedRows),
              #selector(accessibilityDisclosedByRow):
-            return node.level != nil
+            return node.level != nil || node.role == "treeitem"
         case #selector(accessibilityRows), #selector(accessibilityVisibleRows),
              #selector(accessibilitySelectedRows), #selector(accessibilityRowCount):
             return hasRows
