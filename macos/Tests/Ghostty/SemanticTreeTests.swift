@@ -192,13 +192,13 @@ struct SemanticTreeTests {
         #expect(program.announced == [] && waiting.count == 1)
         waiting.forEach { $0() }
         #expect(program.announced == ["1 packed"])
-        // Nothing else waits: a count by itself, another item's state, or a move.
+        // Neither a count by itself nor one with another item's state waits.
         try show(true, false, "one packed")
         #expect(program.announced == ["one packed"])
         try show(true, true, "2 packed")
         #expect(program.announced == ["2 packed"])
-        try show(true, true, "both packed", focus: 3)
-        #expect(program.announced == ["both packed"])
+        try show(true, true, "2 packed", focus: 3)
+        #expect(waiting.isEmpty)
         // An old count isn't said, and an alert doesn't wait.
         try show(true, false, "1 packed", focus: 3)
         let old = waiting
@@ -208,6 +208,86 @@ struct SemanticTreeTests {
         try show(true, true, "Full", focus: 3, role: "alert")
         try show(true, false, "Not full", focus: 3, role: "alert")
         #expect(program.announced == ["Not full"])
+    }
+
+    @Test func aStatusWaitsForTheFocusToMove() throws {
+        var waiting: [() -> Void] = []
+        presenter.later = { waiting.append($1) }
+        defer { presenter.later = { $1() } }
+        func show(_ focus: Int, _ text: String, role: String = "status", menu: String = "File") throws {
+            try self.show([
+                node(1, "group", ["children": [2, 3, 5]]), node(2, "button", ["label": "Actions"]),
+                node(3, "menu", ["label": menu, "children": [4, 6]]), node(4, "menuitem", ["label": "Open"]),
+                node(5, role, ["label": text]), node(6, "menuitem", ["label": "Save"])], focus: focus)
+        }
+        func wait() -> [String] {
+            let due = waiting
+            waiting = []
+            program.announced = []
+            due.forEach { $0() }
+            return program.announced
+        }
+        try show(2, "Ready")
+        _ = wait()
+        // After what has the focus now, and once.
+        try show(4, "Ready")
+        #expect(wait() == ["File"])
+        try show(2, "Opened")
+        #expect(program.announced == [])
+        #expect(wait() == ["Opened"])
+        #expect(wait() == [])
+        // In one with the name of the place, as VoiceOver only says the last of two.
+        try show(4, "Choose")
+        #expect(program.announced == [])
+        #expect(wait() == ["File, Choose"])
+        // Without a move it's said right away.
+        try show(4, "Hurry")
+        #expect(program.announced == ["Hurry"] && wait() == [])
+        // If the focus moves on, it waits again and isn't lost.
+        try show(6, "Two left")
+        let first = waiting
+        waiting = []
+        try show(4, "Two left")
+        first.forEach { $0() }
+        #expect(program.announced == [])
+        #expect(wait() == ["Two left"])
+        // One that has changed since isn't said, not even if it changes back.
+        try show(6, "Saving")
+        try show(6, "Saved")
+        #expect(program.announced == ["Saved"])
+        try show(6, "Saving")
+        #expect(program.announced == ["Saving"])
+        #expect(wait() == [])
+        // An alert doesn't wait, and nothing is held for a surface that isn't in use.
+        try show(4, "Fine", role: "alert")
+        try show(6, "Failed", role: "alert")
+        #expect(program.announced == ["Failed"] && wait() == [])
+        try show(6, "Ready")
+        _ = wait()
+        program.isFocused = false
+        try show(4, "Elsewhere")
+        program.isFocused = true
+        #expect(wait() == [])
+    }
+
+    @Test func menuItemsHaveAMarkIfTheyCanBeChecked() throws {
+        let attribute = NSAccessibility.Attribute(rawValue: "AXMenuItemMarkChar")
+        func mark(_ role: String, _ checked: Any?) throws -> String? {
+            try show([node(1, "menu", ["children": [2]]), node(2, role, ["label": "Word Wrap", "checked": checked ?? NSNull()])], focus: 2)
+            let item = try element(2)
+            let value = item.accessibilityAttributeValue(attribute) as? String
+            #expect(item.accessibilityAttributeNames().contains(attribute) == (value != nil))
+            return value
+        }
+        for role in ["menuitemcheckbox", "menuitemradio"] {
+            #expect(try mark(role, true) == "✓")
+            #expect(try mark(role, false) == "")
+            #expect(try posted(.valueChanged, on: element(2)))
+        }
+        #expect(try mark("menuitemcheckbox", "mixed") == "-")
+        // Others have none: an ordinary item, and what isn't in a menu.
+        #expect(try mark("menuitem", nil) == nil)
+        #expect(try mark("checkbox", true) == nil)
     }
 
     @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {

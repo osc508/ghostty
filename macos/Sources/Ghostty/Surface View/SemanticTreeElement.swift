@@ -165,12 +165,17 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return "\(before + 1) of \(before + 1 + after)"
     }
 
+    /// Whether a menu item is checked, the way that ordinary menus and browsers say it.
+    private var mark: [NSAccessibility.Attribute: String] {
+        node.menuItemMark.map { [.init(rawValue: kAXMenuItemMarkCharAttribute): $0] } ?? [:]
+    }
+
     override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
-        super.accessibilityAttributeNames() + position.keys
+        super.accessibilityAttributeNames() + position.keys + mark.keys
     }
 
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
-        position[attribute] ?? super.accessibilityAttributeValue(attribute)
+        position[attribute] ?? mark[attribute] ?? super.accessibilityAttributeValue(attribute)
     }
     /// VoiceOver reads this beside the text, although it's only there to see in an
     /// empty field.
