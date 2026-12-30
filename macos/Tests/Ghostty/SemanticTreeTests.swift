@@ -290,6 +290,51 @@ struct SemanticTreeTests {
         #expect(try mark("checkbox", true) == nil)
     }
 
+    @Test func errorsAndBusyStatesAreReported() throws {
+        let invalid = NSAccessibility.Attribute(rawValue: "AXInvalid")
+        let busy = NSAccessibility.Attribute(rawValue: "AXElementBusy")
+        let multiselectable = NSAccessibility.Attribute(rawValue: "AXIsMultiSelectable")
+        func show(field: [String: Any] = [:], list: [String: Any] = [:]) throws -> (SemanticTreeElement, SemanticTreeElement) {
+            try self.show([node(1, "group", ["children": [2, 3]]),
+                      node(2, "textbox", ["label": "Port", "value": "80a"].merging(field) { $1 }),
+                      node(3, "listbox", ["label": "Hosts"].merging(list) { $1 })], focus: 2)
+            return (try element(2), try element(3))
+        }
+
+        let (field, list) = try show()
+        for element in [field, list] {
+            #expect(element.accessibilityAttributeNames().contains(invalid) && element.accessibilityAttributeNames().contains(busy))
+            #expect(element.accessibilityAttributeValue(invalid) as? String == "false")
+            #expect(element.accessibilityAttributeValue(busy) as? Bool == false)
+        }
+        // Only something with rows can have several of them selected.
+        #expect(list.accessibilityAttributeNames().contains(multiselectable))
+        #expect(list.accessibilityAttributeValue(multiselectable) as? Bool == false)
+        #expect(!field.accessibilityAttributeNames().contains(multiselectable))
+        #expect(field.accessibilityAttributeValue(multiselectable) == nil)
+
+        _ = try show(field: ["invalid": true])
+        #expect(field.accessibilityAttributeValue(invalid) as? String == "true")
+        #expect(list.accessibilityAttributeValue(invalid) as? String == "false")
+        #expect(posted(.invalidStatusChanged, on: field) && !posted(.invalidStatusChanged, on: list))
+        #expect(!posted(.elementBusyChanged, on: field) && !posted(.elementBusyChanged, on: list))
+
+        // It's still invalid, which isn't news.
+        _ = try show(field: ["invalid": true], list: ["busy": true, "multiselectable": true])
+        #expect(list.accessibilityAttributeValue(busy) as? Bool == true)
+        #expect(field.accessibilityAttributeValue(busy) as? Bool == false)
+        #expect(list.accessibilityAttributeValue(multiselectable) as? Bool == true)
+        #expect(posted(.elementBusyChanged, on: list) && !posted(.elementBusyChanged, on: field))
+        #expect(!posted(.invalidStatusChanged, on: field) && !posted(.invalidStatusChanged, on: list))
+
+        _ = try show()
+        #expect(field.accessibilityAttributeValue(invalid) as? String == "false")
+        #expect(list.accessibilityAttributeValue(busy) as? Bool == false)
+        #expect(list.accessibilityAttributeValue(multiselectable) as? Bool == false)
+        #expect(posted(.invalidStatusChanged, on: field) && !posted(.invalidStatusChanged, on: list))
+        #expect(posted(.elementBusyChanged, on: list) && !posted(.elementBusyChanged, on: field))
+    }
+
     @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {
         let nodes = [
             node(1, "group", ["children": [2, 3]]),

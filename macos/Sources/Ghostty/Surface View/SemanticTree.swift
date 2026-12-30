@@ -80,11 +80,14 @@ extension Ghostty {
             let checked: Checked?
             let expanded: Bool?
             let pressed: Bool?
+            let busy: Bool
             let disabled: Bool
             let hidden: Bool
             let required: Bool
+            let invalid: Bool
             let protected: Bool
             let multiline: Bool
+            let multiselectable: Bool
             let readonly: Bool
             let num: Double?
             let min: Double?
@@ -972,6 +975,8 @@ class SemanticTreePresenter {
             if before.children != now.children { layoutChanged = true }
             if before.platformLabel != now.platformLabel { post(element, .titleChanged, nil) }
             if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
+            if before.invalid != now.invalid { post(element, .invalidStatusChanged, nil) }
+            if before.busy != now.busy { post(element, .elementBusyChanged, nil) }
             if before.sel != now.sel, now.hasCaret { post(element, .selectedTextChanged, nil) }
             if before.expanded != now.expanded, let expanded = now.expanded {
                 let isRow = now.role == "treeitem" || now.role == "row"
@@ -1307,4 +1312,8 @@ extension NSAccessibility.Notification {
     /// A control other than a row opened or closed what it belongs to. AppKit has
     /// no name for this one. It's `kAXExpandedChangedNotification` in AXWebConstants.h.
     static let expandedChanged = NSAccessibility.Notification(rawValue: "AXExpandedChanged")
+    /// What's in a field was rejected, or isn't any more. Browsers post it, and the
+    /// next one when something starts or stops loading.
+    static let invalidStatusChanged = NSAccessibility.Notification(rawValue: "AXInvalidStatusChanged")
+    static let elementBusyChanged = NSAccessibility.Notification(rawValue: "AXElementBusyChanged")
 }

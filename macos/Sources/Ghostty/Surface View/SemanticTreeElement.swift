@@ -170,12 +170,23 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         node.menuItemMark.map { [.init(rawValue: kAXMenuItemMarkCharAttribute): $0] } ?? [:]
     }
 
+    /// States that AppKit has no methods for, by the names that browsers use. There's
+    /// none for `readonly`: a field is read-only if its value can't be set.
+    private var states: [NSAccessibility.Attribute: Any] {
+        var states: [NSAccessibility.Attribute: Any] = [
+            .init(rawValue: "AXInvalid"): node.invalid ? "true" : "false",
+            .init(rawValue: "AXElementBusy"): node.busy,
+        ]
+        if hasRows { states[.init(rawValue: "AXIsMultiSelectable")] = node.multiselectable }
+        return states
+    }
+
     override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
-        super.accessibilityAttributeNames() + position.keys + mark.keys
+        super.accessibilityAttributeNames() + position.keys + mark.keys + states.keys
     }
 
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
-        position[attribute] ?? mark[attribute] ?? super.accessibilityAttributeValue(attribute)
+        position[attribute] ?? mark[attribute] ?? states[attribute] ?? super.accessibilityAttributeValue(attribute)
     }
     /// VoiceOver reads this beside the text, although it's only there to see in an
     /// empty field.
