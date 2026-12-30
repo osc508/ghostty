@@ -1117,7 +1117,7 @@ struct SemanticTreeTests {
 
     @Test(arguments: ["spinbutton", "slider"]) func numbersToSetAreNotPercentages(_ role: String) throws {
         func show(_ num: Double, _ fields: [String: Any] = [:]) throws -> String? {
-            try show([node(1, role, ["label": "Hours", "num": num, "min": 0, "max": 23].merging(fields) { $1 })])
+            try self.show([node(1, role, ["label": "Hours", "num": num, "min": 0, "max": 23].merging(fields) { $1 })])
             return try element(1).accessibilityValueDescription()
         }
         #expect(try show(7) == "7")
