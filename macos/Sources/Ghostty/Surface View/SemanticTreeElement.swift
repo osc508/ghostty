@@ -123,10 +123,11 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     // MARK: Contents
 
     override func accessibilityLabel() -> String? {
-        guard isRoot, let name = presenter?.snapshot?.tree.name else { return node.platformLabel }
+        let names = presenter?.nameFromOthers(of: node)
+        guard isRoot, let name = presenter?.snapshot?.tree.name else { return names ?? node.platformLabel }
         // Says whose interface this is, so a program can't pass its own
         // controls off as the terminal's.
-        guard let label = node.label, label != name else { return name }
+        guard let label = node.label ?? names, label != name else { return name }
         return "\(name), \(label)"
     }
 

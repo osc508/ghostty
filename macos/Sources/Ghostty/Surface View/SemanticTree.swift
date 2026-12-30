@@ -732,6 +732,14 @@ class SemanticTreePresenter {
         node.label ?? texts(node.labelledBy)
     }
 
+    /// The text of the nodes that label one that has no label of its own, such as
+    /// a check box that's also the label of the field after it.
+    func nameFromOthers(of node: Ghostty.SemanticTree.Node) -> String? {
+        guard node.label == nil, !node.labelledBy.isEmpty else { return nil }
+        let text = texts(node.labelledBy)
+        return text.isEmpty ? nil : text
+    }
+
     /// The text of the nodes that describe one that has no description of its own.
     func descriptionFromOthers(of node: Ghostty.SemanticTree.Node) -> String? {
         node.description == nil && !node.describedBy.isEmpty ? texts(node.describedBy) : nil
@@ -978,7 +986,9 @@ class SemanticTreePresenter {
             }
             let now = element.node
             if before.children != now.children { layoutChanged = true }
-            if before.platformLabel != now.platformLabel { post(element, .titleChanged, nil) }
+            let isRenamed = before.platformLabel != now.platformLabel || now.label == nil && (before.labelledBy != now.labelledBy
+                || now.labelledBy.contains { oldNodes[$0]?.label != nodes[$0]?.label || oldNodes[$0]?.value != nodes[$0]?.value })
+            if isRenamed { post(element, .titleChanged, nil) }
             if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
             if before.invalid != now.invalid { post(element, .invalidStatusChanged, nil) }
             if before.busy != now.busy { post(element, .elementBusyChanged, nil) }

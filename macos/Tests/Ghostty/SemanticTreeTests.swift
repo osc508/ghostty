@@ -102,6 +102,29 @@ struct SemanticTreeTests {
         #expect(!presenter.replacesText)
     }
 
+    @Test func nodesCanBeNamedByOthers() throws {
+        func form(_ label: String) -> [[String: Any]] {
+            [node(1, "group", ["children": [2, 3, 4]]), node(2, "checkbox", ["label": label, "checked": true]),
+             node(3, "textbox", ["value": "", "labelled_by": [2]]), node(4, "textbox", ["label": "Port", "labelled_by": [2]])]
+        }
+        try show(form("Proxy server"), focus: 3)
+        let field = try element(3)
+        #expect(field.accessibilityLabel() == "Proxy server")
+        // Its own label comes first.
+        #expect(try element(4).accessibilityLabel() == "Port")
+        #expect(!posted(.titleChanged, on: field))
+
+        try show(form("Proxy"), focus: 3)
+        #expect(field.accessibilityLabel() == "Proxy")
+        #expect(posted(.titleChanged, on: field))
+        #expect(!posted(.titleChanged, on: try element(4)))
+
+        // A password isn't a name.
+        try show([node(1, "group", ["children": [2, 3]]), node(2, "textbox", ["value": "hunter2", "protected": true]),
+                  node(3, "button", ["labelled_by": [2]])])
+        #expect(try element(3).accessibilityLabel() == nil)
+    }
+
     @Test func elementsLastAsLongAsTheirNodes() throws {
         try show([node(1, "listbox", ["children": [2, 3]]), node(2, "option", ["label": "a", "selected": true]), node(3, "option", ["label": "b", "selected": false])], focus: 2)
         let (list, a, b) = (try element(1), try element(2), try element(3))
