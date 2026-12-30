@@ -127,7 +127,7 @@ pub fn noteQuery(self: *Presenter, surface: *Surface) void {
 /// The first accessible child of the surface, before its widgets.
 pub fn firstChild(self: *Presenter) ?*gtk.Accessible {
     const root = self.root orelse return null;
-    return root.as(gtk.Accessible);
+    return root.presented();
 }
 
 /// The tree changed, or there's something to announce. Programs can
@@ -270,6 +270,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
                 const node = by_id.get(id).?;
                 const new_parent = parent_of.get(id);
                 break :blk platformRole(node) == obj.private().role and
+                    isSecret(node) == (obj.private().secret != null) and
                     new_parent == obj.private().parent_id;
             };
             if (keep) continue;
@@ -391,7 +392,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         for (node.children) |child_id| {
             if (!shown.contains(child_id)) continue;
             const child = self.nodes.get(child_id) orelse continue;
-            if (last) |l| l.private().next = child.as(gtk.Accessible) else p.first_child = child;
+            if (last) |l| l.private().next = child.presented() else p.first_child = child;
             last = child;
         }
         if (last) |l| l.private().next = null;
@@ -419,7 +420,13 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
 
     // The root comes ahead of the surface's own widget children.
     const root = self.root.?;
-    root.private().next = if (surface.as(gtk.Widget).getFirstChild()) |w| w.as(gtk.Accessible) else null;
+    root.private().next = next: {
+        var child = surface.as(gtk.Widget).getFirstChild();
+        while (child) |w| : (child = w.getNextSibling()) {
+            if (gobject.ext.cast(SecretField, w) == null) break :next w.as(gtk.Accessible);
+        }
+        break :next null;
+    };
     it = self.nodes.iterator();
     while (it.next()) |entry| {
         const obj = entry.value_ptr.*;
@@ -792,6 +799,11 @@ fn platformRole(node: *const osc508.Node) gtk.AccessibleRole {
     return .group;
 }
 
+/// Whether this is a password field, or another whose text is a secret.
+fn isSecret(node: *const osc508.Node) bool {
+    return node.protected and platformRole(node) == .text_box;
+}
+
 /// Whether the platform reads this from its value rather than its label.
 fn readsValue(node: *const osc508.Node) bool {
     return eql(node.role, "text") or eql(node.role, "option") or liveness(node) != .off;
@@ -901,6 +913,8 @@ pub const SemanticNode = extern struct {
         /// drops its nodes before it goes.
         surface: ?*Surface = null,
         at_context: ?*gtk.ATContext = null,
+        /// Stands in for a node that holds a password. The surface owns it.
+        secret: ?*SecretField = null,
         parent_id: ?u32 = null,
         first_child: ?*Self = null,
         next: ?*gtk.Accessible = null,
@@ -921,10 +935,17 @@ pub const SemanticNode = extern struct {
         p.id = node.id;
         p.surface = surface;
         p.role = platformRole(node);
+        if (isSecret(node)) p.secret = .new(self, surface);
         // Hidden until it's linked into the tree, so that showing it
         // then tells GTK it was added.
         setHidden(self.as(gtk.Accessible), true);
         return self;
+    }
+
+    /// The object that GTK knows the node as.
+    fn presented(self: *Self) *gtk.Accessible {
+        const secret = self.private().secret orelse return self.as(gtk.Accessible);
+        return secret.as(gtk.Accessible);
     }
 
     /// Unlink it and drop the presenter's reference.
@@ -934,6 +955,13 @@ pub const SemanticNode = extern struct {
         p.first_child = null;
         p.next = null;
         self.as(gtk.Accessible).setAccessibleParent(null, null);
+        if (p.secret) |secret| {
+            // The context refers to the widget, so it goes first.
+            if (p.at_context) |ctx| ctx.as(gobject.Object).unref();
+            p.at_context = null;
+            p.secret = null;
+            secret.remove();
+        }
         self.unref();
     }
 
@@ -947,6 +975,8 @@ pub const SemanticNode = extern struct {
         const alloc = Application.default().allocator();
         const acc = self.as(gtk.Accessible);
         const p = self.private();
+        // The surface can have been hidden and shown again.
+        if (p.secret) |secret| secret.realize();
 
         // Properties.
         setString(acc, .label, label);
@@ -1039,7 +1069,7 @@ pub const SemanticNode = extern struct {
         const p = self.private();
         if (p.at_context == null) {
             const display = if (p.surface) |s| s.as(gtk.Widget).getDisplay() else return null;
-            p.at_context = gtk.ATContext.create(p.role, acc, display);
+            p.at_context = gtk.ATContext.create(p.role, self.presented(), display);
         }
         const ctx = p.at_context orelse return null;
         return @ptrCast(ctx.as(gobject.Object).ref());
@@ -1060,7 +1090,7 @@ pub const SemanticNode = extern struct {
         const p = self.private();
         const surface = p.surface orelse return null;
         const parent: *gtk.Accessible = if (p.parent_id) |pid|
-            if (surface.semanticTree().nodes.get(pid)) |n| n.as(gtk.Accessible) else return null
+            if (surface.semanticTree().nodes.get(pid)) |n| n.presented() else return null
         else
             surface.as(gtk.Accessible);
         return @ptrCast(parent.as(gobject.Object).ref());
@@ -1069,7 +1099,7 @@ pub const SemanticNode = extern struct {
     fn getFirstAccessibleChild(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
         const self = fromAccessible(acc) orelse return null;
         const child = self.private().first_child orelse return null;
-        return @ptrCast(child.as(gobject.Object).ref());
+        return @ptrCast(child.presented().as(gobject.Object).ref());
     }
 
     fn getNextAccessibleSibling(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
@@ -1178,6 +1208,204 @@ pub const SemanticNode = extern struct {
             gobject.ext.registerProperties(class, &.{
                 properties.@"accessible-role".impl,
             });
+        }
+
+        pub const as = C.Class.as;
+    };
+};
+
+//---------------------------------------------------------------
+// The accessible object of a password field
+
+/// Screen readers read out the keys that are typed, unless the field has the
+/// role of a password. GTK has no such role to set. It decides by type, and
+/// since 4.20 takes an editable widget whose text has the input purpose of a
+/// password. So such a node has a widget that GTK is given in its place, and
+/// that passes everything on to the node.
+///
+/// It's a child of the surface, because GTK says nothing about a widget that
+/// isn't realized, but it's never mapped, so it's never drawn or focused.
+const SecretField = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = gtk.Widget;
+    pub const Implements = [_]type{ gtk.Accessible, gtk.AccessibleText, gtk.Editable };
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticSecretField",
+        .instanceInit = &init,
+        .classInit = &Class.init,
+        .parent_class = &Class.parent,
+        .private = .{ .Type = Private, .offset = &Private.offset },
+        .implements = &.{
+            gobject.ext.implement(gtk.Accessible, .{ .init = &initAccessible }),
+            gobject.ext.implement(gtk.AccessibleText, .{ .init = &initAccessibleText }),
+            gobject.ext.implement(gtk.Editable, .{ .init = &initEditable }),
+        },
+    });
+
+    const Private = struct {
+        /// Not a reference: the node removes this before it goes.
+        node: ?*SemanticNode = null,
+        /// Always empty. It only says that this is a password.
+        text: ?*gtk.Text = null,
+
+        pub var offset: c_int = 0;
+    };
+
+    fn new(node: *SemanticNode, surface: *Surface) *Self {
+        const self = gobject.ext.newInstance(Self, .{});
+        self.private().node = node;
+        const widget = self.as(gtk.Widget);
+        widget.setChildVisible(0);
+        // Ahead of the surface's own children, so that none leads to it.
+        widget.insertAfter(surface.as(gtk.Widget), null);
+        self.realize();
+        return self;
+    }
+
+    fn init(self: *Self, _: *Class) callconv(.c) void {
+        const text: *gtk.Text = .new();
+        _ = text.as(gobject.Object).refSink();
+        self.private().* = .{ .text = text };
+        text.setInputPurpose(.password);
+        text.setVisibility(0);
+        text.as(gtk.Editable).setEditable(0);
+        self.as(gtk.Editable).initDelegate();
+    }
+
+    fn realize(self: *Self) void {
+        const widget = self.as(gtk.Widget);
+        const surface = widget.getParent() orelse return;
+        if (surface.getRealized() != 0) widget.realize();
+    }
+
+    fn remove(self: *Self) void {
+        self.private().node = null;
+        self.as(gtk.Widget).unparent();
+    }
+
+    fn dispose(self: *Self) callconv(.c) void {
+        const p = self.private();
+        p.node = null;
+        if (p.text) |text| {
+            self.as(gtk.Editable).finishDelegate();
+            p.text = null;
+            text.as(gobject.Object).unref();
+        }
+        gobject.Object.virtual_methods.dispose.call(Class.parent, self.as(Parent));
+    }
+
+    fn getProperty(self: *Self, id: c_uint, value: *gobject.Value, pspec: *gobject.ParamSpec) callconv(.c) void {
+        _ = gtk.Editable.delegateGetProperty(self.as(gobject.Object), id, value, pspec);
+    }
+
+    fn setProperty(self: *Self, id: c_uint, value: *const gobject.Value, pspec: *gobject.ParamSpec) callconv(.c) void {
+        _ = gtk.Editable.delegateSetProperty(self.as(gobject.Object), id, value, pspec);
+    }
+
+    /// The node as GTK sees any other.
+    fn nodeOf(acc: *gtk.Accessible) ?*gtk.Accessible {
+        const self = gobject.ext.cast(Self, acc) orelse return null;
+        const node = self.private().node orelse return null;
+        return node.as(gtk.Accessible);
+    }
+
+    fn initAccessible(iface: *gtk.AccessibleInterface) callconv(.c) void {
+        iface.f_get_at_context = &getAtContext;
+        iface.f_get_platform_state = &getPlatformState;
+        iface.f_get_accessible_parent = &getAccessibleParent;
+        iface.f_get_first_accessible_child = &getFirstAccessibleChild;
+        iface.f_get_next_accessible_sibling = &getNextAccessibleSibling;
+        iface.f_get_bounds = &getBounds;
+    }
+
+    /// Not until the node has made one, which it does for itself.
+    fn getAtContext(acc: *gtk.Accessible) callconv(.c) ?*gtk.ATContext {
+        const self = gobject.ext.cast(Self, acc) orelse return null;
+        const node = self.private().node orelse return null;
+        const ctx = node.private().at_context orelse return null;
+        return @ptrCast(ctx.as(gobject.Object).ref());
+    }
+
+    fn getPlatformState(acc: *gtk.Accessible, state: gtk.AccessiblePlatformState) callconv(.c) c_int {
+        return SemanticNode.getPlatformState(nodeOf(acc) orelse return 0, state);
+    }
+
+    fn getAccessibleParent(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        return SemanticNode.getAccessibleParent(nodeOf(acc) orelse return null);
+    }
+
+    fn getFirstAccessibleChild(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        return SemanticNode.getFirstAccessibleChild(nodeOf(acc) orelse return null);
+    }
+
+    fn getNextAccessibleSibling(acc: *gtk.Accessible) callconv(.c) ?*gtk.Accessible {
+        return SemanticNode.getNextAccessibleSibling(nodeOf(acc) orelse return null);
+    }
+
+    fn getBounds(acc: *gtk.Accessible, x: *c_int, y: *c_int, w: *c_int, h: *c_int) callconv(.c) c_int {
+        return SemanticNode.getBounds(nodeOf(acc) orelse return 0, x, y, w, h);
+    }
+
+    // There's never any text: the program doesn't send it (§12.3).
+
+    fn initAccessibleText(iface: *gtk.AccessibleTextInterface) callconv(.c) void {
+        iface.f_get_contents = &getContents;
+        iface.f_get_contents_at = &getContentsAt;
+        iface.f_get_caret_position = &getCaretPosition;
+        iface.f_get_selection = &getSelection;
+    }
+
+    fn getContents(_: *gtk.AccessibleText, _: c_uint, _: c_uint) callconv(.c) *glib.Bytes {
+        return SemanticNode.bytes("");
+    }
+
+    fn getContentsAt(
+        _: *gtk.AccessibleText,
+        _: c_uint,
+        _: gtk.AccessibleTextGranularity,
+        out_start: *c_uint,
+        out_end: *c_uint,
+    ) callconv(.c) *glib.Bytes {
+        out_start.* = 0;
+        out_end.* = 0;
+        return SemanticNode.bytes("");
+    }
+
+    fn getCaretPosition(_: *gtk.AccessibleText) callconv(.c) c_uint {
+        return 0;
+    }
+
+    fn getSelection(_: *gtk.AccessibleText, n_ranges: *usize, _: ?*[*]gtk.AccessibleTextRange) callconv(.c) c_int {
+        n_ranges.* = 0;
+        return 0;
+    }
+
+    fn initEditable(iface: *gtk.EditableInterface) callconv(.c) void {
+        iface.f_get_delegate = &getDelegate;
+    }
+
+    fn getDelegate(editable: *gtk.Editable) callconv(.c) ?*gtk.Editable {
+        const self = gobject.ext.cast(Self, editable) orelse return null;
+        const text = self.private().text orelse return null;
+        return text.as(gtk.Editable);
+    }
+
+    const C = Common(Self, Private);
+    pub const as = C.as;
+    const private = C.private;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        var parent: *Parent.Class = undefined;
+        pub const Instance = Self;
+
+        fn init(class: *Class) callconv(.c) void {
+            gobject.Object.virtual_methods.dispose.implement(class, &dispose);
+            gobject.Object.virtual_methods.get_property.implement(class, &getProperty);
+            gobject.Object.virtual_methods.set_property.implement(class, &setProperty);
+            _ = gtk.Editable.installProperties(class.as(gobject.Object.Class), 1);
+            class.as(gtk.Widget.Class).setAccessibleRole(.text_box);
         }
 
         pub const as = C.Class.as;
@@ -1422,6 +1650,12 @@ test "roles, and the text of protected nodes" {
     try testing.expectEqualStrings("", try platformText(testing.allocator, &password));
     const none: Nodes = .empty;
     try testing.expectEqual(null, try platformLabel(testing.allocator, &password, &none));
+}
+
+test "only a text field is a password field" {
+    try testing.expect(isSecret(&.{ .id = 1, .role = "textbox", .protected = true }));
+    try testing.expect(!isSecret(&.{ .id = 1, .role = "textbox" }));
+    try testing.expect(!isSecret(&.{ .id = 1, .role = "paragraph", .protected = true }));
 }
 
 test "the text of a paragraph has its label" {
