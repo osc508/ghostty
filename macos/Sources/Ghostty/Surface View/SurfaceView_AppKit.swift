@@ -226,6 +226,7 @@ extension Ghostty {
         /// The interface of the program in this surface, if it describes it.
         private(set) lazy var semanticTree = SemanticTreePresenter(view: self, source: .init(
             tree: { [weak self] in self?.surfaceModel?.semanticTree() },
+            cells: { [weak self] in self?.surfaceModel?.semanticTreeText(of: $0) },
             announcements: { [weak self] in self?.surfaceModel?.takeSemanticTreeAnnouncements() },
             setWanted: { [weak self] in self?.surfaceModel?.setSemanticTreeWanted($0) },
             perform: { [weak self] in self?.surfaceModel?.performSemanticTreeAction($1, on: $0) ?? false },

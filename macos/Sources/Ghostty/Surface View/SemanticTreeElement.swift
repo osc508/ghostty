@@ -131,7 +131,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return "\(name), \(label)"
     }
 
-    override func accessibilityValue() -> Any? { node.platformValue }
+    override func accessibilityValue() -> Any? { node.showsCells ? text : node.platformValue }
     /// VoiceOver reads what's important here right after the name. It reads an
     /// element's help seconds later, or never if the user goes on before that. In
     /// menus it reads neither at once, so there it's in the label.
@@ -340,7 +340,10 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
 
     // MARK: Text
 
-    private var text: String { node.platformText ?? "" }
+    /// What's on the screen, if this stands for a part of it.
+    private var cells: SemanticCells? { presenter?.cells(of: node) }
+
+    private var text: String { (node.showsCells ? cells?.text : node.platformText) ?? "" }
 
     override func accessibilityNumberOfCharacters() -> Int { text.utf16.count }
 
@@ -349,6 +352,9 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     }
 
     override func accessibilitySelectedTextRange() -> NSRange {
+        if let cells, let caret = cells.caret {
+            return NSRange(location: SemanticText.utf16Offset(caret, in: cells.text), length: 0)
+        }
         guard let sel = node.sel else { return NSRange(location: text.utf16.count, length: 0) }
         let start = SemanticText.utf16Offset(min(sel.anchor, sel.focus), in: text)
         let end = SemanticText.utf16Offset(max(sel.anchor, sel.focus), in: text)
@@ -388,8 +394,11 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return lines.indices.contains(line) ? lines[line] : NSRange(location: NSNotFound, length: 0)
     }
 
-    /// Programs only say where the whole control is.
-    override func accessibilityFrame(for range: NSRange) -> NSRect { accessibilityFrame() }
+    /// Programs only say where the whole control is, but the cells of the screen
+    /// have their own places.
+    override func accessibilityFrame(for range: NSRange) -> NSRect {
+        cells.flatMap { presenter?.frame(of: range, in: $0) } ?? accessibilityFrame()
+    }
 
     override func setAccessibilityValue(_ value: Any?) {
         if let value = value as? String {

@@ -8,6 +8,9 @@ struct SemanticTreeTests {
     final class Program {
         var tree: String?
         var announcements: String?
+        /// What's on the screen where a node is.
+        var cells: [UInt32: String] = [:]
+        var cellReads = 0
         var accepts = #"{"numeric":true,"text":true}"#
         var performed: [(UInt32, String)] = []
         var posted: [(AnyObject, NSAccessibility.Notification)] = []
@@ -34,6 +37,10 @@ struct SemanticTreeTests {
         let program = program
         presenter = SemanticTreePresenter(view: view, source: .init(
             tree: { program.json() },
+            cells: { id in
+                program.cellReads += 1
+                return program.cells[id].map { Data($0.utf8) }
+            },
             announcements: { program.announcements.map { Data($0.utf8) } },
             setWanted: { _ in },
             perform: { program.performed.append(($0, String(decoding: $1, as: UTF8.self))); return true },
@@ -1382,6 +1389,136 @@ struct SemanticTreeTests {
                 #expect(try posted(.expandedChanged, on: element(2)) == opened)
             }
         }
+    }
+
+    /// What the core reads from the screen for a node.
+    func cells(_ text: String, widths: String? = nil, caret: Int? = nil, col: Int = 0, row: Int = 0) throws -> String {
+        let widths = widths ?? String(text.unicodeScalars.map { $0 == "\n" ? "0" : "1" })
+        let cells: [String: Any] = ["text": text, "widths": widths, "caret": caret ?? NSNull(), "col": col, "row": row]
+        return String(decoding: try JSONSerialization.data(withJSONObject: cells), as: UTF8.self)
+    }
+
+    @Test func terminalNodesHaveTheTextOfTheirCells() throws {
+        // "$ ls", "a日🎉é" with the accent as a code point of its own, and a blank row.
+        program.cells = [2: try cells("$ ls\na日🎉e\u{301}\n", widths: "11110122100", caret: 7, col: 5, row: 3)]
+        try show([node(1, "group", ["children": [2]]), node(2, "terminal", ["label": "Shell", "bounds": [5, 3, 20, 3]])], focus: 2)
+        let shell = try element(2)
+        #expect(presenter.focused === shell)
+        #expect(shell.accessibilityRole() == .textArea && shell.accessibilityLabel() == "Shell")
+        #expect(shell.accessibilityValue() as? String == "$ ls\na日🎉e\u{301}\n")
+        for selector in [#selector(NSAccessibilityElement.accessibilityString(for:)), #selector(NSAccessibilityElement.accessibilitySelectedTextRange),
+                         #selector(NSAccessibilityElement.accessibilityFrame(for:)), #selector(NSAccessibilityElement.accessibilityRange(forLine:))] {
+            #expect(shell.isAccessibilitySelectorAllowed(selector))
+        }
+
+        // The emoji is two UTF-16 units, so it's at 7 and 8.
+        #expect(shell.accessibilityNumberOfCharacters() == 12)
+        #expect(shell.accessibilityVisibleCharacterRange() == NSRange(location: 0, length: 12))
+        #expect(shell.accessibilityString(for: NSRange(location: 7, length: 2)) == "🎉")
+        #expect(shell.accessibilitySelectedTextRange() == NSRange(location: 7, length: 0))
+        #expect(shell.accessibilityInsertionPointLineNumber() == 1)
+        #expect(shell.accessibilityLine(for: 4) == 0 && shell.accessibilityLine(for: 5) == 1 && shell.accessibilityLine(for: 12) == 2)
+        #expect(shell.accessibilityRange(forLine: 0) == NSRange(location: 0, length: 5))
+        #expect(shell.accessibilityRange(forLine: 1) == NSRange(location: 5, length: 7))
+        #expect(shell.accessibilityRange(forLine: 2) == NSRange(location: 12, length: 0))
+
+        // Cells are 10 by 20, from 4 across and 2 down.
+        let scale = view.convertToBacking(NSSize(width: 1, height: 1)).width
+        func frame(_ col: Int, _ row: Int, _ cols: Int, _ rows: Int = 1) -> NSRect {
+            window.convertToScreen(NSRect(
+                x: Double(4 + col * 10) / scale, y: 600 - Double(2 + (row + rows) * 20) / scale,
+                width: Double(cols * 10) / scale, height: Double(rows * 20) / scale))
+        }
+        #expect(shell.accessibilityFrame(for: NSRange(location: 2, length: 2)) == frame(7, 3, 2))
+        #expect(shell.accessibilityFrame(for: NSRange(location: 6, length: 1)) == frame(6, 4, 2))
+        #expect(shell.accessibilityFrame(for: NSRange(location: 7, length: 2)) == frame(8, 4, 2))
+        // The accent is in the same cell as its letter.
+        #expect(shell.accessibilityFrame(for: NSRange(location: 10, length: 1)) == frame(10, 4, 1))
+        #expect(shell.accessibilityFrame(for: NSRange(location: 0, length: 12)) == frame(5, 3, 6, 2))
+        // Without any characters it's where they would be.
+        #expect(shell.accessibilityFrame(for: NSRange(location: 4, length: 0)) == frame(9, 3, 1))
+        #expect(shell.accessibilityFrame(for: NSRange(location: 4, length: 1)) == frame(9, 3, 1))
+        #expect(shell.accessibilityFrame(for: NSRange(location: 12, length: 0)) == frame(5, 5, 1))
+        #expect(shell.accessibilityFrame() == frame(5, 3, 20, 3))
+    }
+
+    @Test func changesInCellsArePosted() throws {
+        func post(_ text: String, _ caret: Int?) throws -> [NSAccessibility.Notification] {
+            program.cells[2] = try cells(text, caret: caret)
+            program.posted = []
+            presenter.cellsChanged()
+            let shell = try element(2)
+            #expect(program.posted.allSatisfy { $0.0 === shell })
+            #expect(shell.accessibilityValue() as? String == text)
+            return program.posted.map(\.1)
+        }
+        let nodes = [node(1, "group", ["children": [2, 3]]), node(2, "terminal", ["label": "Shell"]), node(3, "button", ["label": "Close"])]
+        program.cells = [2: try cells("$ \n", caret: 2)]
+        try show(nodes, focus: 2)
+        let shell = try element(2)
+        #expect(!posted(.valueChanged, on: shell) && !posted(.selectedTextChanged, on: shell))
+
+        #expect(try post("$ \n", 2) == [])
+        #expect(try post("$ l\n", 3) == [.valueChanged, .selectedTextChanged])
+        #expect(try post("$ l\n", 2) == [.valueChanged, .selectedTextChanged])
+        // Output that leaves the cursor and its line alone.
+        #expect(try post("$ l\nok", 2) == [.valueChanged])
+        // Another line under a cursor that stays.
+        #expect(try post("% l\nok", 2) == [.valueChanged, .selectedTextChanged])
+        // The cursor goes elsewhere, and the text changes without it.
+        #expect(try post("% l\nok", nil) == [])
+        #expect(shell.accessibilitySelectedTextRange() == NSRange(location: 6, length: 0))
+        #expect(try post("% l\nok!", nil) == [.valueChanged])
+
+        // An update of the tree that has nothing to do with it.
+        try show(nodes, focus: 3)
+        #expect(!posted(.valueChanged, on: shell))
+        // One that comes along with new text.
+        program.cells[2] = try cells("$ \n", caret: 2)
+        try show(nodes, focus: 2)
+        #expect(posted(.valueChanged, on: shell) && posted(.selectedTextChanged, on: shell))
+        #expect(program.announced.isEmpty)
+    }
+
+    @Test func cellsAreOnlyReadWhenTheyAreShown() throws {
+        program.cells = [2: try cells("secret", caret: 1)]
+        func shell(_ fields: [String: Any]) throws -> SemanticTreeElement {
+            program.cellReads = 0
+            try show([node(1, "group", ["children": [2]]), node(2, "terminal", fields)], focus: 2)
+            presenter.cellsChanged()
+            return try element(2)
+        }
+        // A multiplexer that sends the text of its panes knows it best.
+        let sent = try shell(["value": "from\nthe pane", "sel": ["anchor": 5, "focus": 5], "readonly": true])
+        #expect(sent.accessibilityValue() as? String == "from\nthe pane")
+        #expect(sent.accessibilitySelectedTextRange() == NSRange(location: 5, length: 0) && sent.accessibilityInsertionPointLineNumber() == 1)
+        #expect(sent.accessibilityIsAttributeSettable(.selectedTextRange) == false)
+        #expect(sent.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilitySelectedTextRange)))
+        #expect(program.cellReads == 0)
+        let secret = try shell(["protected": true])
+        #expect(secret.accessibilityValue() == nil && program.cellReads == 0)
+
+        // VoiceOver only follows the cursor where the user can type.
+        #expect(try shell([:]).accessibilityIsAttributeSettable(.selectedTextRange))
+        // Many questions read the screen once.
+        program.cellReads = 0
+        for _ in 0..<5 { #expect(try element(2).accessibilityNumberOfCharacters() == 6) }
+        #expect(program.cellReads == 0)
+        // It isn't on the screen.
+        program.cells = [:]
+        #expect(try shell([:]).accessibilityValue() as? String == "")
+    }
+
+    @Test func cellsAreReadAgainAfterAWhile() throws {
+        var time = 0.0
+        presenter.now = { time }
+        program.cells = [1: try cells("one")]
+        try show([node(1, "terminal")])
+        program.cells = [1: try cells("two")]
+        #expect(try element(1).accessibilityValue() as? String == "one")
+        // Nothing says that they changed while the window is covered.
+        time = 1
+        #expect(try element(1).accessibilityValue() as? String == "two")
     }
 
     @Test func everyRoleInTheSpecIsMapped() {

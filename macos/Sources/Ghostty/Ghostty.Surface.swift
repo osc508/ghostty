@@ -81,6 +81,13 @@ extension Ghostty {
             data(ghostty_surface_semantic_tree(surface))
         }
 
+        /// The text of the cells that a `terminal` node covers as JSON, or nil if
+        /// it's not on the screen. From the first call on, there's an action when
+        /// it may have changed.
+        func semanticTreeText(of node: UInt32) -> Data? {
+            data(ghostty_surface_semantic_tree_text(surface, node))
+        }
+
         /// Take what the program wants announced as JSON, or nil if there's nothing.
         func takeSemanticTreeAnnouncements() -> Data? {
             data(ghostty_surface_semantic_tree_announcements(surface))

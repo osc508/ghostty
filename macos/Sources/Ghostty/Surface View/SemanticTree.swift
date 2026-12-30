@@ -137,14 +137,19 @@ extension Ghostty.SemanticTree.Node {
 
     /// Whether it's a field to type in, and nothing else. In a combo box, VoiceOver
     /// says the name of the field instead of the item that the user gets to if its
-    /// text can be set.
-    var isEditable: Bool { isTextField && role != "combobox" && !readonly && !disabled }
+    /// text can be set. The user types in an embedded terminal too.
+    var isEditable: Bool { (isTextField && role != "combobox" || role == "terminal") && !readonly && !disabled }
 
     /// Whether there's text with a caret to follow. Programs that show a text to
     /// read or edit, rather than a field, say where the caret is in it.
     var hasCaret: Bool {
-        isTextField || (sel != nil && ["document", "code", "log"].contains(role))
+        isTextField || role == "terminal" || (sel != nil && ["document", "code", "log"].contains(role))
     }
+
+    /// Whether its text is what's in its cells on the screen, such as a shell in
+    /// a part of the program. Some multiplexers send the text themselves, and they
+    /// know better than the screen what belongs to a pane.
+    var showsCells: Bool { role == "terminal" && value == nil && !protected }
 
     var isTable: Bool { role == "table" || role == "grid" }
 
@@ -327,6 +332,64 @@ enum SemanticText {
     static func line(at offset: Int, in text: String) -> Int {
         let lines = lines(text)
         return lines.firstIndex { offset < NSMaxRange($0) } ?? lines.count - 1
+    }
+}
+
+/// What's in the cells of a node that stands for a part of the screen.
+///
+/// Sync with: `Surface.SemanticTreeText` in Surface.zig
+struct SemanticCells: Decodable, Equatable {
+    /// One line per row, without the spaces at the end.
+    let text: String
+    /// How many columns each code point of the text covers, as digits.
+    let widths: String
+    /// The code point that the cursor is on, or nil if it's elsewhere.
+    let caret: Int?
+    /// The cell of the screen that the text starts in.
+    let col: Int
+    let row: Int
+
+    /// The text of the line that the cursor is on.
+    var caretLine: String? {
+        caret.map {
+            let line = SemanticText.lines(text)[SemanticText.line(at: SemanticText.utf16Offset($0, in: text), in: text)]
+            return (text as NSString).substring(with: line)
+        }
+    }
+
+    /// The cells of the screen around a range of the text. There's always at
+    /// least one, so that an empty range has a place too.
+    func area(of range: NSRange) -> (col: Int, row: Int, cols: Int, rows: Int) {
+        var offset = 0, line = 0, next = 0
+        // The columns of the last code point that has any. Those after it that
+        // have none, such as accents, are in the same cell.
+        var cell = 0..<0
+        var place: (col: Int, line: Int)?
+        var found: (cols: Range<Int>, lines: ClosedRange<Int>)?
+        for (scalar, digit) in zip(text.unicodeScalars, widths.utf8) {
+            let isNewline = scalar == "\n"
+            let width = Int(digit) - 48
+            if isNewline { cell = next..<next } else if width > 0 { cell = next..<(next + width) }
+            let end = offset + UTF16.width(scalar)
+            if end > range.location {
+                if place == nil { place = (cell.lowerBound, line) }
+                if offset >= NSMaxRange(range) { break }
+                if !isNewline {
+                    found = found.map {
+                        (min($0.cols.lowerBound, cell.lowerBound)..<max($0.cols.upperBound, cell.upperBound), $0.lines.lowerBound...line)
+                    } ?? (cell, line...line)
+                }
+            }
+            offset = end
+            next = isNewline ? 0 : next + width
+            if isNewline {
+                line += 1
+                cell = 0..<0
+            }
+        }
+        if let found { return (col + found.cols.lowerBound, row + found.lines.lowerBound, found.cols.count, found.lines.count) }
+        let at = place ?? (next, line)
+        return (col + at.col, row + at.line, 1, 1)
     }
 }
 
@@ -537,6 +600,8 @@ class SemanticTreePresenter {
     /// Where trees come from and actions go to.
     struct Source {
         var tree: () -> Data?
+        /// The text in the cells of a node.
+        var cells: (UInt32) -> Data?
         var announcements: () -> Data?
         var setWanted: (Bool) -> Void
         var perform: (UInt32, Data) -> Bool
@@ -557,6 +622,11 @@ class SemanticTreePresenter {
     private var headerMoves = 0
     /// The nodes that aren't hidden, and aren't inside one that is.
     private var shown: Set<UInt32> = []
+    /// What was read from the screen, and when.
+    private var cells: [UInt32: (cells: SemanticCells?, at: TimeInterval)] = [:]
+    /// What the platform was told about last.
+    private var toldCells: [UInt32: (element: SemanticTreeElement, cells: SemanticCells)] = [:]
+    private var checkingCells = false
     private var refreshing = false
     private var queried = false
     private var voiceOverObserver: NSKeyValueObservation?
@@ -763,20 +833,32 @@ class SemanticTreePresenter {
         return window.convertToScreen(view.convert(rect, to: nil))
     }
 
+    /// The part of the screen that a range of the text of some cells covers.
+    func frame(of range: NSRange, in cells: SemanticCells) -> NSRect? {
+        guard let view, let window = view.window, let grid = snapshot?.grid else { return nil }
+        let area = cells.area(of: range)
+        let rect = localFrame(col: area.col, row: area.row, cols: area.cols, rows: area.rows, grid: grid, in: view)
+        return window.convertToScreen(view.convert(rect, to: nil))
+    }
+
+    private func localFrame(col: Int, row: Int, cols: Int, rows: Int, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
+        let size = view.convertFromBacking(NSSize(
+            width: Double(cols) * grid.cellWidth,
+            height: Double(rows) * grid.cellHeight))
+        let origin = view.convertFromBacking(NSSize(
+            width: grid.x + Double(col) * grid.cellWidth,
+            height: grid.y + Double(row) * grid.cellHeight))
+        let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
+        return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
+            .intersection(view.bounds)
+    }
+
     private func localFrame(of node: Ghostty.SemanticTree.Node) -> NSRect {
         guard let view, let snapshot else { return .zero }
         if let bounds = node.bounds, bounds.count == 4 {
             let grid = snapshot.grid
             let top = snapshot.tree.region.map { grid.cursorRow - $0.above } ?? 0
-            let size = view.convertFromBacking(NSSize(
-                width: Double(bounds[2]) * grid.cellWidth,
-                height: Double(bounds[3]) * grid.cellHeight))
-            let origin = view.convertFromBacking(NSSize(
-                width: grid.x + Double(bounds[0]) * grid.cellWidth,
-                height: grid.y + Double(bounds[1] + top) * grid.cellHeight))
-            let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
-            return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
-                .intersection(view.bounds)
+            return localFrame(col: bounds[0], row: bounds[1] + top, cols: bounds[2], rows: bounds[3], grid: grid, in: view)
         }
         let frames = children(of: node).filter { $0.node.bounds != nil }.map { localFrame(of: $0.node) }
         guard let first = frames.first else {
@@ -806,6 +888,54 @@ class SemanticTreePresenter {
             element = child
         }
         return element
+    }
+
+    // MARK: Cells
+
+    /// How long to use what was read, unless something says that it changed.
+    /// Nothing does while the window is covered. Screen readers ask for many
+    /// things at once, and each would read the screen again.
+    static let cellsLast: TimeInterval = 0.5
+    /// Programs can draw far more often than anyone can listen.
+    static let cellsPause: TimeInterval = 0.05
+
+    /// What's in the cells of a node that stands for a part of the screen.
+    func cells(of node: Ghostty.SemanticTree.Node) -> SemanticCells? {
+        guard node.showsCells else { return nil }
+        let time = now()
+        if let read = cells[node.id], time - read.at < Self.cellsLast { return read.cells }
+        let read = source.cells(node.id).flatMap { try? JSONDecoder().decode(SemanticCells.self, from: $0) }
+        cells[node.id] = (read, time)
+        return read
+    }
+
+    /// The screen or the cursor may have changed.
+    func cellsChanged() {
+        guard !checkingCells, shown.contains(where: { elements[$0]?.node.showsCells == true }) else { return }
+        checkingCells = true
+        later(Self.cellsPause) { [weak self] in
+            self?.checkingCells = false
+            self?.notifyCells()
+        }
+    }
+
+    /// Tell the platform what's new in the cells since the last time.
+    private func notifyCells() {
+        cells = [:]
+        let told = toldCells
+        toldCells = [:]
+        for id in shown {
+            guard let element = elements[id], let new = cells(of: element.node) else { continue }
+            toldCells[id] = (element, new)
+            guard let old = told[id], old.element === element else { continue }
+            // A program can also scroll its text under a cursor that stays where it
+            // is, which is a move to another line for whoever is listening.
+            let moved = new.caret != nil && (new.caret != old.cells.caret || new.caretLine != old.cells.caretLine)
+            // VoiceOver says nothing about a move without the first of these, even if
+            // the text is the same.
+            if moved || new.text != old.cells.text { post(element, .valueChanged, nil) }
+            if moved { post(element, .selectedTextChanged, nil) }
+        }
     }
 
     // MARK: Actions
@@ -858,6 +988,7 @@ class SemanticTreePresenter {
 
         elements = [:]
         tables = [:]
+        cells = [:]
         for node in snapshot?.tree.nodes ?? [] {
             // Programs may give an id to a different control once the old one
             // has gone, which is a new element as far as the platform knows.
@@ -892,6 +1023,7 @@ class SemanticTreePresenter {
             old: old, oldElements: oldElements, oldNodes: oldNodes, oldShown: oldShown,
             oldFocus: oldFocus, oldItem: oldItem
         )
+        notifyCells()
         let moved = old != nil && focused !== oldFocus && surfaceIsFocused
         if moved { hold(from: oldText) }
         introduce(from: oldWhereabouts)
@@ -1145,7 +1277,7 @@ class SemanticTreePresenter {
             let node = element.node
             texts[node.id] = .init(
                 role: node.role, name: name(of: node),
-                value: node.isTextField || node.protected || node.num != nil ? nil : node.value,
+                value: node.isTextField || node.role == "terminal" || node.protected || node.num != nil ? nil : node.value,
                 description: node.description, help: node.help)
         }
         return texts
