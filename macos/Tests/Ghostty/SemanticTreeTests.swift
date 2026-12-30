@@ -1115,6 +1115,32 @@ struct SemanticTreeTests {
         #expect(try element(1).accessibilityValue() as? String == "")
     }
 
+    @Test(arguments: ["spinbutton", "slider"]) func numbersToSetAreNotPercentages(_ role: String) throws {
+        func show(_ num: Double, _ fields: [String: Any] = [:]) throws -> String? {
+            try show([node(1, role, ["label": "Hours", "num": num, "min": 0, "max": 23].merging(fields) { $1 })])
+            return try element(1).accessibilityValueDescription()
+        }
+        #expect(try show(7) == "7")
+        #expect(try element(1).accessibilityValue() as? NSNumber == 7)
+        #expect(try element(1).accessibilityMinValue() as? NSNumber == 0)
+        #expect(try element(1).accessibilityMaxValue() as? NSNumber == 23)
+        #expect(try show(8) == "8")
+        #expect(posted(.valueChanged, on: try element(1)))
+        #expect(try show(0) == "0")
+        #expect(try show(-5, ["min": -10]) == "-5")
+        #expect(try show(2.5) == "2.5")
+        #expect(try show(0.1 + 0.2) == "0.3")
+        #expect(try show(12000, ["max": 20000]) == "12000")
+        #expect(try show(7, ["value": "7 in the morning"]) == "7 in the morning")
+    }
+
+    @Test(arguments: ["progressbar", "meter"]) func progressStaysAPercentage(_ role: String) throws {
+        try show([node(1, role, ["num": 3, "min": 0, "max": 10])])
+        #expect(try element(1).accessibilityValueDescription() == nil)
+        try show([node(1, role, ["num": 3, "min": 0, "max": 10, "value": "3 of 10 files"])])
+        #expect(try element(1).accessibilityValueDescription() == "3 of 10 files")
+    }
+
     @Test func boundsBecomeFrames() throws {
         try show([node(1, "button", ["bounds": [2, 1, 3, 1]])])
         let scale = view.convertToBacking(NSSize(width: 1, height: 1)).width

@@ -196,9 +196,16 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     override func accessibilityMinValue() -> Any? { node.min.map(NSNumber.init(value:)) }
     override func accessibilityMaxValue() -> Any? { node.max.map(NSNumber.init(value:)) }
 
-    /// How a number should be read out, such as "3 of 10 files".
+    /// How a number should be read out, such as "3 of 10 files". Without this,
+    /// VoiceOver turns a number with a minimum and a maximum into a percentage:
+    /// 7 out of 0 to 23 is "30.4 %". That's right for progress, but whoever sets
+    /// a number has to hear the number.
     override func accessibilityValueDescription() -> String? {
-        node.num == nil ? nil : node.value
+        guard let num = node.num else { return nil }
+        if let value = node.value { return value }
+        guard node.role == "spinbutton" || node.role == "slider" else { return nil }
+        // 7 rather than 7.0, and 0.3 rather than 0.30000000000000004.
+        return num.formatted(.number.precision(.significantDigits(1...15)).grouping(.never).locale(Locale(identifier: "en_US_POSIX")))
     }
 
     override func isAccessibilityProtectedContent() -> Bool { node.protected }
