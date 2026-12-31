@@ -366,15 +366,19 @@ struct SemanticTreeTests {
         #expect(program.announced == ["2 packed"])
         try show(true, true, "2 packed", focus: 3)
         #expect(waiting.isEmpty)
-        // An old count isn't said, and an alert doesn't wait.
+        // An old count isn't said.
         try show(true, false, "1 packed", focus: 3)
         let old = waiting
         try show(true, true, "2 packed", focus: 3)
         old.forEach { $0() }
         #expect(program.announced == [])
+        // An alert would cut "checked" off as well, so it waits, but not without a tick.
         try show(true, true, "Full", focus: 3, role: "alert")
+        #expect(program.announced == ["Full"])
         try show(true, false, "Not full", focus: 3, role: "alert")
-        #expect(program.announced == ["Not full"])
+        #expect(program.announced == [] && waiting.count == 1)
+        waiting.forEach { $0() }
+        #expect(program.announced == ["Not full"] && program.interrupted == ["Full"])
     }
 
     @Test func aStatusWaitsForTheFocusToMove() throws {
