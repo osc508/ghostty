@@ -328,9 +328,8 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .enquiry_response = opts.config.enquiry_response,
         .xt_checksum_report = opts.config.xt_checksum_report,
         .semantic_tree = .init(alloc, .{
-            // GTK has no public API for assistive technology to act on
-            // anything but a widget.
-            .numeric_actions = apprt.runtime != apprt.gtk,
+            .numeric_actions = true,
+            // GTK has no action with text to pass on.
             .text_actions = apprt.runtime != apprt.gtk,
             .bounds = true,
         }),

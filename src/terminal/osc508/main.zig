@@ -21,6 +21,7 @@ pub const Region = tree.Region;
 pub const Reply = session.Reply;
 pub const Sequence = inband.Sequence;
 pub const Session = session.Session;
+pub const Standard = session.Standard;
 pub const Tree = tree.Tree;
 pub const Update = tree.Update;
 

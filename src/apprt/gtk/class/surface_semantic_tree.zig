@@ -271,6 +271,8 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
                 const new_parent = parent_of.get(id);
                 break :blk platformRole(node) == obj.private().role and
                     isSecret(node) == (obj.private().secret != null) and
+                    // One that no longer has actions keeps its place.
+                    (obj.private().actor != null or !needsActor(node, snap.?.accepts)) and
                     new_parent == obj.private().parent_id;
             };
             if (keep) continue;
@@ -340,7 +342,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         while (it.next()) |id| {
             if (self.nodes.contains(id.*)) continue;
             const node = by_id.get(id.*).?;
-            const obj = SemanticNode.new(surface, node);
+            const obj = SemanticNode.new(surface, node, s.accepts);
             obj.private().parent_id = parent_of.get(node.id);
             self.nodes.put(alloc, node.id, obj) catch |err| {
                 obj.release();
@@ -415,6 +417,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
                 try platformDescription(tmp, node, &by_id),
             ),
             try platformText(tmp, node),
+            s.accepts,
         );
     }
 
@@ -423,7 +426,8 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     root.private().next = next: {
         var child = surface.as(gtk.Widget).getFirstChild();
         while (child) |w| : (child = w.getNextSibling()) {
-            if (gobject.ext.cast(SecretField, w) == null) break :next w.as(gtk.Accessible);
+            if (gobject.ext.cast(SecretField, w) == null and
+                gobject.ext.cast(Actor, w) == null) break :next w.as(gtk.Accessible);
         }
         break :next null;
     };
@@ -915,6 +919,8 @@ pub const SemanticNode = extern struct {
         at_context: ?*gtk.ATContext = null,
         /// Stands in for a node that holds a password. The surface owns it.
         secret: ?*SecretField = null,
+        /// Stands in for a node with actions. The surface owns it.
+        actor: ?*Actor = null,
         parent_id: ?u32 = null,
         first_child: ?*Self = null,
         next: ?*gtk.Accessible = null,
@@ -929,13 +935,17 @@ pub const SemanticNode = extern struct {
         pub var offset: c_int = 0;
     };
 
-    fn new(surface: *Surface, node: *const osc508.Node) *Self {
+    fn new(surface: *Surface, node: *const osc508.Node, accepts: osc508.Accepts) *Self {
         const self = gobject.ext.newInstance(Self, .{});
         const p = self.private();
         p.id = node.id;
         p.surface = surface;
         p.role = platformRole(node);
-        if (isSecret(node)) p.secret = .new(self, surface);
+        if (isSecret(node)) {
+            p.secret = .new(self, surface);
+        } else if (needsActor(node, accepts)) {
+            p.actor = .new(self, surface);
+        }
         // Hidden until it's linked into the tree, so that showing it
         // then tells GTK it was added.
         setHidden(self.as(gtk.Accessible), true);
@@ -944,8 +954,10 @@ pub const SemanticNode = extern struct {
 
     /// The object that GTK knows the node as.
     fn presented(self: *Self) *gtk.Accessible {
-        const secret = self.private().secret orelse return self.as(gtk.Accessible);
-        return secret.as(gtk.Accessible);
+        const p = self.private();
+        if (p.secret) |secret| return secret.as(gtk.Accessible);
+        if (p.actor) |actor| return actor.as(gtk.Accessible);
+        return self.as(gtk.Accessible);
     }
 
     /// Unlink it and drop the presenter's reference.
@@ -962,6 +974,12 @@ pub const SemanticNode = extern struct {
             p.secret = null;
             secret.remove();
         }
+        if (p.actor) |actor| {
+            if (p.at_context) |ctx| ctx.as(gobject.Object).unref();
+            p.at_context = null;
+            p.actor = null;
+            actor.remove();
+        }
         self.unref();
     }
 
@@ -971,12 +989,20 @@ pub const SemanticNode = extern struct {
         label: ?[]const u8,
         description: ?[]const u8,
         text: []const u8,
+        accepts: osc508.Accepts,
     ) void {
         const alloc = Application.default().allocator();
         const acc = self.as(gtk.Accessible);
         const p = self.private();
         // The surface can have been hidden and shown again.
-        if (p.secret) |secret| secret.realize();
+        if (p.secret) |secret| {
+            realizeStandIn(secret.as(gtk.Widget));
+            enableActions(secret.as(gtk.Widget), node, accepts);
+        }
+        if (p.actor) |actor| {
+            realizeStandIn(actor.as(gtk.Widget));
+            enableActions(actor.as(gtk.Widget), node, accepts);
+        }
 
         // Properties.
         setString(acc, .label, label);
@@ -1060,7 +1086,9 @@ pub const SemanticNode = extern struct {
         iface.f_get_bounds = &getBounds;
     }
 
+    /// The node that this is, or that this stands in for.
     fn fromAccessible(acc: *gtk.Accessible) ?*Self {
+        if (gobject.ext.cast(Actor, acc)) |actor| return actor.private().node;
         return gobject.ext.cast(Self, acc);
     }
 
@@ -1129,7 +1157,10 @@ pub const SemanticNode = extern struct {
     }
 
     fn textOfAccessible(at: *gtk.AccessibleText) ?*Private {
-        const self = gobject.ext.cast(Self, at) orelse return null;
+        const self = if (gobject.ext.cast(Actor, at)) |actor|
+            actor.private().node orelse return null
+        else
+            gobject.ext.cast(Self, at) orelse return null;
         return self.private();
     }
 
@@ -1215,6 +1246,150 @@ pub const SemanticNode = extern struct {
 };
 
 //---------------------------------------------------------------
+// Actions
+
+/// GTK only tells AT-SPI about the actions of widgets. For most widgets those
+/// are the actions of the widget's class that are enabled. Orca looks for them
+/// by name, and with dashes these are the names it knows.
+const action_names = names: {
+    const actions = std.enums.values(osc508.Standard);
+    var names: [actions.len]struct { osc508.Standard, [:0]const u8 } = undefined;
+    for (actions, &names) |action, *name| {
+        var buf: [@tagName(action).len:0]u8 = @tagName(action).*;
+        for (&buf) |*c| if (c.* == '_') {
+            c.* = '-';
+        };
+        const final = buf;
+        name.* = .{ action, &final };
+    }
+    break :names names;
+};
+
+fn lists(node: *const osc508.Node, action: osc508.Standard) bool {
+    for (node.actions) |name| if (std.mem.eql(u8, name, @tagName(action))) return true;
+    return false;
+}
+
+/// Whether the program wants to be told about any action of the node.
+fn needsActor(node: *const osc508.Node, accepts: osc508.Accepts) bool {
+    // A secret already has a widget, which has the actions.
+    if (!accepts.numeric or isSecret(node)) return false;
+    for (action_names) |a| if (lists(node, a[0])) return true;
+    return false;
+}
+
+fn installActions(class: *gtk.Widget.Class) void {
+    for (action_names) |a| class.installAction(a[1], null, &activateAction);
+}
+
+/// Offer the actions that the node lists.
+fn enableActions(widget: *gtk.Widget, node: *const osc508.Node, accepts: osc508.Accepts) void {
+    for (action_names) |a| {
+        widget.actionSetEnabled(a[1], @intFromBool(accepts.numeric and lists(node, a[0])));
+    }
+}
+
+/// The update that the program sends next is the answer.
+fn activateAction(widget: *gtk.Widget, name: [*:0]const u8, _: ?*glib.Variant) callconv(.c) void {
+    const node: *SemanticNode = (if (gobject.ext.cast(Actor, widget)) |actor|
+        actor.private().node
+    else if (gobject.ext.cast(SecretField, widget)) |secret|
+        secret.private().node
+    else
+        null) orelse return;
+    const p = node.private();
+    const surface = p.surface orelse return;
+    const core = surface.core() orelse return;
+    for (action_names) |a| if (std.mem.eql(u8, std.mem.span(name), a[1])) {
+        _ = core.semanticTreeAction(p.id, .{ .standard = a[0] }) catch |err| {
+            log.warn("unable to send an action err={}", .{err});
+        };
+        return;
+    };
+}
+
+/// Put a widget that stands in for a node in the surface. It's never mapped,
+/// so it's never drawn or focused.
+fn addStandIn(widget: *gtk.Widget, surface: *Surface) void {
+    widget.setChildVisible(0);
+    // Ahead of the surface's own children, so that none leads to it.
+    widget.insertAfter(surface.as(gtk.Widget), null);
+    realizeStandIn(widget);
+}
+
+/// GTK says nothing about a widget that isn't realized.
+fn realizeStandIn(widget: *gtk.Widget) void {
+    const surface = widget.getParent() orelse return;
+    if (surface.getRealized() != 0) widget.realize();
+}
+
+/// A node with actions has a widget that GTK is given in its place, which
+/// passes everything on to the node, as a password field has.
+const Actor = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = gtk.Widget;
+    pub const Implements = [_]type{ gtk.Accessible, gtk.AccessibleText };
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticActor",
+        .classInit = &Class.init,
+        .parent_class = &Class.parent,
+        .private = .{ .Type = Private, .offset = &Private.offset },
+        .implements = &.{
+            gobject.ext.implement(gtk.Accessible, .{ .init = &initAccessible }),
+            gobject.ext.implement(gtk.AccessibleText, .{ .init = &SemanticNode.initAccessibleText }),
+        },
+    });
+
+    const Private = struct {
+        /// Not a reference: the node removes this before it goes.
+        node: ?*SemanticNode = null,
+
+        pub var offset: c_int = 0;
+    };
+
+    fn new(node: *SemanticNode, surface: *Surface) *Self {
+        const self = gobject.ext.newInstance(Self, .{});
+        self.private().node = node;
+        addStandIn(self.as(gtk.Widget), surface);
+        return self;
+    }
+
+    fn remove(self: *Self) void {
+        self.private().node = null;
+        self.as(gtk.Widget).unparent();
+    }
+
+    fn initAccessible(iface: *gtk.AccessibleInterface) callconv(.c) void {
+        SemanticNode.initAccessible(iface);
+        iface.f_get_at_context = &getAtContext;
+    }
+
+    /// Not until the node has made one, which it does for itself.
+    fn getAtContext(acc: *gtk.Accessible) callconv(.c) ?*gtk.ATContext {
+        const node = SemanticNode.fromAccessible(acc) orelse return null;
+        const ctx = node.private().at_context orelse return null;
+        return @ptrCast(ctx.as(gobject.Object).ref());
+    }
+
+    const C = Common(Self, Private);
+    pub const as = C.as;
+    const private = C.private;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        var parent: *Parent.Class = undefined;
+        pub const Instance = Self;
+
+        fn init(class: *Class) callconv(.c) void {
+            installActions(class.as(gtk.Widget.Class));
+        }
+
+        pub const as = C.Class.as;
+    };
+};
+
+//---------------------------------------------------------------
 // The accessible object of a password field
 
 /// Screen readers read out the keys that are typed, unless the field has the
@@ -1255,11 +1430,7 @@ const SecretField = extern struct {
     fn new(node: *SemanticNode, surface: *Surface) *Self {
         const self = gobject.ext.newInstance(Self, .{});
         self.private().node = node;
-        const widget = self.as(gtk.Widget);
-        widget.setChildVisible(0);
-        // Ahead of the surface's own children, so that none leads to it.
-        widget.insertAfter(surface.as(gtk.Widget), null);
-        self.realize();
+        addStandIn(self.as(gtk.Widget), surface);
         return self;
     }
 
@@ -1271,12 +1442,6 @@ const SecretField = extern struct {
         text.setVisibility(0);
         text.as(gtk.Editable).setEditable(0);
         self.as(gtk.Editable).initDelegate();
-    }
-
-    fn realize(self: *Self) void {
-        const widget = self.as(gtk.Widget);
-        const surface = widget.getParent() orelse return;
-        if (surface.getRealized() != 0) widget.realize();
     }
 
     fn remove(self: *Self) void {
@@ -1406,6 +1571,7 @@ const SecretField = extern struct {
             gobject.Object.virtual_methods.set_property.implement(class, &setProperty);
             _ = gtk.Editable.installProperties(class.as(gobject.Object.Class), 1);
             class.as(gtk.Widget.Class).setAccessibleRole(.text_box);
+            installActions(class.as(gtk.Widget.Class));
         }
 
         pub const as = C.Class.as;
@@ -1725,4 +1891,20 @@ test "names and descriptions come from other nodes when there's no text" {
     try testing.expectEqualStrings("Fruit", (try platformLabel(alloc, &nodes[4], &tree.by_id)).?);
     try testing.expectEqualStrings("Fresh", (try platformDescription(alloc, &nodes[4], &tree.by_id)).?);
     try testing.expectEqual(null, try platformLabel(alloc, &nodes[5], &tree.by_id));
+}
+
+test "nodes that need a widget for their actions" {
+    const none: osc508.Node = .{ .id = 1, .role = "button" };
+    const click: osc508.Node = .{ .id = 2, .role = "button", .actions = &.{ "focus", "show_context_menu" } };
+    const text: osc508.Node = .{ .id = 3, .role = "textbox", .actions = &.{"set_value"} };
+    try testing.expect(needsActor(&click, .{ .numeric = true }));
+    try testing.expect(!needsActor(&click, .{ .text = true }));
+    try testing.expect(!needsActor(&none, .{ .numeric = true }));
+    try testing.expect(!needsActor(&text, .{ .numeric = true, .text = true }));
+    const password: osc508.Node = .{ .id = 4, .role = "textbox", .protected = true, .actions = &.{"click"} };
+    try testing.expect(!needsActor(&password, .{ .numeric = true }));
+    try testing.expect(lists(&click, .focus) and !lists(&click, .click));
+    // The names that Orca looks for.
+    try testing.expectEqualStrings("click", action_names[0][1]);
+    for (action_names) |a| if (a[0] == .show_context_menu) try testing.expectEqualStrings("show-context-menu", a[1]);
 }
