@@ -248,13 +248,13 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         };
     }
 
-    // The nodes that are shown: reachable from the root, and not hidden.
+    // The nodes that are shown: all that the root leads to.
     var shown: Ids = .empty;
     if (snap) |s| if (by_id.get(s.tree.root)) |root| {
         var stack: std.ArrayList(*const osc508.Node) = .empty;
         try stack.append(tmp, root);
         while (stack.pop()) |node| {
-            if (node.hidden or shown.contains(node.id)) continue;
+            if (shown.contains(node.id)) continue;
             try shown.put(tmp, node.id, {});
             for (node.children) |child| if (by_id.get(child)) |c| try stack.append(tmp, c);
         }
@@ -373,7 +373,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     // screen reader wouldn't say them. What had the focus loses its own only
     // afterwards, as they would be said on the way out.
     const old_focus = self.focus_id;
-    self.focus_id = focusTarget(s, &by_id, &parent_of, &shown);
+    self.focus_id = focusTarget(s, &by_id, &shown);
     const leaving: ?*SemanticNode = if (self.focused) |f|
         if (f.private().id != self.focus_id) f else null
     else
@@ -476,20 +476,13 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
 }
 
 /// The node the user is at: the focus, or the item a list that keeps the
-/// focus itself says is current. With a text field it's the field. If the
-/// focus is hidden, it's the nearest node around it that isn't.
+/// focus itself says is current. With a text field it's the field.
 fn focusTarget(
     s: *const Snapshot,
     by_id: *const Nodes,
-    parent_of: *const std.AutoHashMapUnmanaged(u32, u32),
     shown: *const Ids,
 ) ?u32 {
     const node = by_id.get(s.tree.focus) orelse return null;
-    if (!shown.contains(node.id)) {
-        var id = node.id;
-        while (!shown.contains(id)) id = parent_of.get(id) orelse return null;
-        return id;
-    }
     if (!isTextField(node)) if (node.active) |active| {
         if (shown.contains(active)) return active;
     };
@@ -868,7 +861,6 @@ const Items = struct {
     fn add(self: *Items, node: *const osc508.Node, by_id: *const Nodes, item: []const u8) void {
         for (node.children) |id| {
             const child = by_id.get(id) orelse continue;
-            if (child.hidden) continue;
             if (std.mem.eql(u8, child.role, item)) {
                 self.count += 1;
                 self.size = @max(self.size, child.size orelse 0);
@@ -912,8 +904,7 @@ fn withHeaders(alloc: Allocator, headers: []const u8, description: ?[]const u8) 
 }
 
 /// What the nodes that `labelled_by` or `described_by` lists say, or null
-/// if that's nothing. They may be hidden, as in ARIA. Many nodes can refer
-/// to the same long texts, so there's a limit to what each of them copies.
+/// if that's nothing. Many nodes can refer to the same long texts, so there's a limit to what each of them copies.
 fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (ids) |id| {
@@ -2164,7 +2155,7 @@ const TestTree = struct {
         for (nodes) |*node| {
             try self.by_id.put(alloc, node.id, node);
             for (node.children) |child| try self.parent_of.put(alloc, child, node.id);
-            if (!node.hidden) try self.shown.put(alloc, node.id, {});
+            try self.shown.put(alloc, node.id, {});
         }
         return self;
     }
@@ -2261,21 +2252,18 @@ test "the focus is the current item, except from a text field" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const nodes = [_]osc508.Node{
-        .{ .id = 1, .role = "group", .children = &.{ 2, 3, 4, 5, 6, 7 } },
+        .{ .id = 1, .role = "group", .children = &.{ 2, 3, 4, 6, 7 } },
         .{ .id = 2, .role = "listbox", .active = 4 },
         .{ .id = 3, .role = "searchbox", .active = 4 },
         .{ .id = 4, .role = "option" },
-        .{ .id = 5, .role = "button", .hidden = true },
-        .{ .id = 8, .role = "group", .children = &.{9} },
-        .{ .id = 9, .role = "button", .hidden = true },
         .{ .id = 6, .role = "combobox", .active = 4 },
         // An empty value can be left out, so the caret also makes it a field.
         .{ .id = 7, .role = "combobox", .sel = .{ .anchor = 0, .focus = 0 }, .active = 4 },
     };
     const tree: TestTree = try .init(arena.allocator(), &nodes);
-    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 5, 1 }, .{ 9, 8 }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
+    for ([_][2]?u32{ .{ 2, 4 }, .{ 3, 3 }, .{ 4, 4 }, .{ 6, 4 }, .{ 7, 7 } }) |case| {
         const s = testSnapshot(&nodes, case[0].?, null);
-        try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.parent_of, &tree.shown));
+        try testing.expectEqual(case[1], focusTarget(&s, &tree.by_id, &tree.shown));
     }
 }
 
@@ -2417,11 +2405,10 @@ test "the size of a list" {
         .{ .id = 22, .role = "option", .pos = 6, .size = 400 },
         .{ .id = 30, .role = "listbox", .children = &.{ 31, 32 } },
         .{ .id = 31, .role = "group", .children = &.{ 33, 34 } },
-        .{ .id = 32, .role = "group", .children = &.{ 35, 36 } },
+        .{ .id = 32, .role = "group", .children = &.{35} },
         .{ .id = 33, .role = "option", .size = 2 },
         .{ .id = 34, .role = "option", .size = 2 },
         .{ .id = 35, .role = "option" },
-        .{ .id = 36, .role = "option", .hidden = true },
         .{ .id = 40, .role = "menu", .children = &.{41} },
         .{ .id = 41, .role = "menuitem" },
     };

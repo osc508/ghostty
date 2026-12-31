@@ -64,7 +64,7 @@ struct SemanticTreeTests {
         let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed", "has_popup",
                       "num", "min", "max", "step", "pos", "size", "level", "rows", "cols", "row", "col", "live",
                       "active", "sel", "bounds", "lang"]
-        let off = ["busy", "disabled", "hidden", "required", "invalid", "protected", "multiline",
+        let off = ["busy", "disabled", "required", "invalid", "protected", "multiline",
                    "multiselectable", "readonly"]
         var all: [String: Any] = ["id": id, "role": role]
         absent.forEach { all[$0] = NSNull() }
@@ -650,11 +650,11 @@ struct SemanticTreeTests {
 
     @Test func headersFollowTheTable() throws {
         // A long table that has scrolled, two header rows, and a table in a cell.
-        func show(_ rows: [Int], hidden: Bool = false) throws {
+        func show(_ rows: [Int]) throws {
             try self.show([
                 node(1, "table", ["children": rows, "rows": 50001]), node(2, "rowgroup", ["children": [10, 20]]),
                 node(10, "row", ["children": [11, 12]]), node(11, "columnheader"), node(12, "columnheader"),
-                node(20, "row", ["children": [21, 22]]), node(21, "columnheader"), node(22, "columnheader", ["hidden": hidden]),
+                node(20, "row", ["children": [21, 22]]), node(21, "columnheader"), node(22, "columnheader"),
                 node(30, "row", ["children": [31, 32], "row": 900]), node(31, "cell"), node(32, "cell", ["children": [40]]),
                 node(40, "table", ["children": [41]]), node(41, "row", ["children": [42]]), node(42, "cell")])
         }
@@ -663,8 +663,6 @@ struct SemanticTreeTests {
         #expect(try element(32).accessibilityRowIndexRange().location == 900)
         #expect(ids(try element(42).accessibilityColumnHeaderUIElements()) == [])
         #expect(ids(try element(1).accessibilityRowHeaderUIElements()) == [])
-        try show([2, 30], hidden: true)
-        #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [12])
         try show([30])
         #expect(ids(try element(32).accessibilityColumnHeaderUIElements()) == [])
         #expect(try !element(32).isAccessibilitySelectorAllowed(#selector(SemanticTreeElement.accessibilityColumnHeaderUIElements)))
@@ -1149,35 +1147,6 @@ struct SemanticTreeTests {
         #expect(try show("dune", role: "searchbox", ["active": 3, "label": "Find"]) == [])
     }
 
-    @Test func hiddenNodesAreLeftOut() throws {
-        try show([node(1, "group", ["children": [2, 3]]), node(2, "text", ["label": "a", "hidden": true]), node(3, "text", ["label": "b"])])
-        #expect(presenter.root?.accessibilityChildren() as? [SemanticTreeElement] == [try element(3)])
-    }
-
-    @Test func nothingInAHiddenNodeIsPresented() throws {
-        let nodes = { (hidden: Bool, count: String) in
-            [self.node(1, "group", ["children": [2, 5]]), self.node(2, "group", ["children": [3, 4], "hidden": hidden]),
-             self.node(3, "button"), self.node(4, "status", ["label": count]), self.node(5, "listbox", ["active": 3])]
-        }
-        // An active item that's hidden is ignored.
-        try show(nodes(true, "1 result"), focus: 5)
-        #expect(presenter.focused === (try element(5)))
-        // A live region is quiet.
-        try show(nodes(true, "2 results"), focus: 5)
-        #expect(program.announced == [])
-        // The focus goes to what's around it.
-        try show(nodes(true, "2 results"), focus: 3)
-        #expect(presenter.focused === (try element(1)))
-        #expect(posted(.focusedUIElementChanged, on: try element(1)))
-        // Until it's shown.
-        try show(nodes(false, "2 results"), focus: 3)
-        #expect(presenter.focused === (try element(3)))
-        #expect(posted(.focusedUIElementChanged, on: try element(3)) && posted(.layoutChanged, on: view))
-        #expect(program.announced == ["2 results"])
-        try show(nodes(false, "2 results"), focus: 5)
-        #expect(presenter.focused === (try element(3)))
-    }
-
     @Test func onlyAcceptedActionsAreOffered() throws {
         let nodes = [node(1, "button", ["actions": ["click", "focus", "set_value"], "custom_actions": [["id": 7, "label": "Stage"]]])]
         try show(nodes)
@@ -1313,10 +1282,10 @@ struct SemanticTreeTests {
     @Test func nodesWithoutBoundsUseTheOnesAroundThem() throws {
         func rows(_ row: Int) -> [[String: Any]] {
             [node(1, "group", ["children": [2, 9]]), node(2, "grid", ["children": [3, 6]]),
-             node(3, "row", ["bounds": [0, row, 20, 1], "children": [4, 5, 8]]),
+             node(3, "row", ["bounds": [0, row, 20, 1], "children": [4, 5]]),
              node(4, "rowheader", ["label": "node"]), node(5, "gridcell", ["label": "4812", "children": [7]]),
              node(6, "row", ["bounds": [0, row + 1, 20, 1]]), node(7, "link", ["bounds": [5, row, 2, 1]]),
-             node(8, "gridcell", ["hidden": true]), node(9, "status", ["value": "ready"])]
+             node(9, "status", ["value": "ready"])]
         }
         try show(rows(1))
         func frame(_ id: UInt32) throws -> NSRect { presenter.frame(of: try element(id).node) }

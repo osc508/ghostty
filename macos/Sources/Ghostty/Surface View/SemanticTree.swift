@@ -84,7 +84,6 @@ extension Ghostty {
             let hasPopup: String?
             let busy: Bool
             let disabled: Bool
-            let hidden: Bool
             let required: Bool
             let invalid: Bool
             let protected: Bool
@@ -738,7 +737,7 @@ class SemanticTreePresenter {
     /// What to say about it besides what's in it.
     private var newHeaders: (id: UInt32, text: String)?
     private var headerMoves = 0
-    /// The nodes that aren't hidden, and aren't inside one that is.
+    /// The nodes that are shown: all that the root leads to.
     private var shown: Set<UInt32> = []
     /// What was read from the screen, and when.
     private var cells: [UInt32: (cells: SemanticCells?, at: TimeInterval)] = [:]
@@ -825,17 +824,7 @@ class SemanticTreePresenter {
 
     /// The node the user is at.
     var focused: SemanticTreeElement? {
-        guard let snapshot, var element = elements[snapshot.tree.focus] else { return nil }
-        guard shown.contains(element.node.id) else {
-            // A hidden node can't have the focus, so it goes to the nearest
-            // one around it that's shown.
-            while !shown.contains(element.node.id) {
-                guard element.node.id != snapshot.tree.root, let parent = element.parentID.flatMap({ elements[$0] })
-                else { return nil }
-                element = parent
-            }
-            return element
-        }
+        guard let snapshot, let element = elements[snapshot.tree.focus] else { return nil }
         // A list that keeps the focus itself says which item is current. With
         // a text field it's the field that the user is typing in.
         if !element.node.isTextField, let active = element.node.active, shown.contains(active), let item = elements[active] {
@@ -856,7 +845,7 @@ class SemanticTreePresenter {
     }
 
     func children(of node: Ghostty.SemanticTree.Node) -> [SemanticTreeElement] {
-        node.children.compactMap { elements[$0] }.filter { !$0.node.hidden }
+        node.children.compactMap { elements[$0] }
     }
 
     /// The table that an element is, or is a cell of.
@@ -1174,7 +1163,7 @@ class SemanticTreePresenter {
         shown = []
         var visit = snapshot.map { [$0.tree.root] } ?? []
         while let id = visit.popLast() {
-            guard let node = elements[id]?.node, !node.hidden else { continue }
+            guard let node = elements[id]?.node else { continue }
             shown.insert(id)
             visit += node.children
         }

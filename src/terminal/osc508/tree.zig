@@ -166,7 +166,6 @@ pub const Node = struct {
     pressed: ?bool = null,
     busy: bool = false,
     disabled: bool = false,
-    hidden: bool = false,
     required: bool = false,
     invalid: bool = false,
     protected: bool = false,

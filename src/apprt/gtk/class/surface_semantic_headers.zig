@@ -76,7 +76,6 @@ const Table = struct {
     fn addRows(self: *Table, node: *const Node) Allocator.Error!void {
         for (node.children) |id| {
             const child = self.by_id.get(id) orelse continue;
-            if (child.hidden) continue;
             if (eql(child.role, "row")) {
                 try self.addRow(child);
             } else if (eql(child.role, "rowgroup") or eql(child.role, "group") or eql(child.role, "generic")) {
@@ -103,7 +102,6 @@ const Table = struct {
     fn findCells(self: *Table, node: *const Node, found: *std.ArrayList(*const Node)) Allocator.Error!void {
         for (node.children) |id| {
             const child = self.by_id.get(id) orelse continue;
-            if (child.hidden) continue;
             if (isCell(child)) {
                 try found.append(self.alloc, child);
             } else if (eql(child.role, "group") or eql(child.role, "generic")) {
@@ -237,7 +235,7 @@ pub const News = struct {
         if (!node.protected) if (node.value) |value| if (value.len > 0) return value;
         if (depth < 32) for (node.children) |id| {
             const child = by_id.get(id) orelse continue;
-            if (!child.hidden) try add(alloc, &text, try textOf(alloc, by_id, child, depth + 1));
+            try add(alloc, &text, try textOf(alloc, by_id, child, depth + 1));
         };
         return text.items;
     }
@@ -320,16 +318,15 @@ test "a cell comes with the headers that are news" {
 test "headers in tables that aren't so simple" {
     var t: TestTable = .{};
     defer t.deinit();
-    // Two header rows and a hidden header, far above the rows that are there,
+    // Two header rows, one of them shorter, far above the rows that are there,
     // and a table in a cell.
     const nodes = [_]Node{
         .{ .id = 1, .role = "table", .children = &.{ 10, 20, 30 } },
         .{ .id = 10, .role = "row", .children = &.{ 11, 12 } },
         .{ .id = 11, .role = "columnheader", .label = "2026" },
         .{ .id = 12, .role = "columnheader", .label = "2027" },
-        .{ .id = 20, .role = "row", .children = &.{ 21, 22 } },
+        .{ .id = 20, .role = "row", .children = &.{21} },
         .{ .id = 21, .role = "columnheader", .label = "May" },
-        .{ .id = 22, .role = "columnheader", .label = "June", .hidden = true },
         .{ .id = 30, .role = "row", .row = 900, .children = &.{ 31, 32 } },
         .{ .id = 31, .role = "cell" },
         .{ .id = 32, .role = "cell", .children = &.{40} },
