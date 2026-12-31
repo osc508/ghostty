@@ -1178,6 +1178,24 @@ struct SemanticTreeTests {
         #expect(program.performed.map(\.1) == [#"{"do":"focus"}"#])
     }
 
+    /// Like AppKit's own, a disabled button has a press action that does nothing, or VoiceOver
+    /// says "no action available" instead of "dimmed".
+    @Test func disabledButtonsCanBePressedInVain() throws {
+        let press = #selector(NSAccessibilityElement.accessibilityPerformPress)
+        try show([node(1, "toolbar", ["children": [2, 3, 4, 5]]),
+                  node(2, "button", ["label": "Done", "actions": ["click"]]),
+                  node(3, "button", ["label": "Move up", "disabled": true, "actions": ["click"]]),
+                  node(4, "button", ["label": "Move down", "disabled": true]),
+                  node(5, "text", ["label": "Plants", "disabled": true])], focus: 3)
+        #expect(try element(2).isAccessibilityEnabled())
+        for id: UInt32 in [3, 4] {
+            let button = try element(id)
+            #expect(!button.isAccessibilityEnabled() && button.isAccessibilitySelectorAllowed(press) && !button.accessibilityPerformPress())
+        }
+        #expect(try !element(5).isAccessibilitySelectorAllowed(press))
+        #expect(program.performed.isEmpty)
+    }
+
     @Test func textOffsetsAreConverted() throws {
         try show([node(1, "textbox", ["multiline": true, "value": "a👻b\ncd", "sel": ["anchor": 5, "focus": 2], "actions": ["set_selection"]])])
         let field = try element(1)

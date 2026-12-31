@@ -459,7 +459,9 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     /// Only offer what the program would act on.
     override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
         switch selector {
-        case #selector(accessibilityPerformPress): return accepts(press)
+        // AppKit's own buttons still offer it while they're disabled. Without it, VoiceOver
+        // says "no action available" instead of "dimmed". Pressing it does nothing.
+        case #selector(accessibilityPerformPress): return accepts(press) || node.disabled && node.isPressable
         case #selector(accessibilityPerformPick): return accepts("click") && node.platformRole.0 == .menuItem
         case #selector(accessibilityPerformIncrement): return accepts("increment")
         case #selector(accessibilityPerformDecrement): return accepts("decrement")

@@ -286,6 +286,9 @@ extension Ghostty.SemanticTree.Node {
         }
     }
 
+    /// Whether it's a kind of control that's there to be pressed, whatever the program accepts.
+    var isPressable: Bool { [.button, .checkBox, .radioButton, .popUpButton, .menuItem, .link].contains(platformRole.0) }
+
     /// Whether the parts that VoiceOver says by itself when they change are the same.
     func hasSameState(as other: Self) -> Bool {
         checked == other.checked && pressed == other.pressed && expanded == other.expanded && selected == other.selected
