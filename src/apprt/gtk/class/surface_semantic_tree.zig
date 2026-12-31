@@ -417,6 +417,7 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
                 try platformDescription(tmp, node, &by_id),
             ),
             try platformText(tmp, node),
+            setSize(node, &by_id),
             s.accepts,
         );
     }
@@ -803,6 +804,41 @@ fn platformRole(node: *const osc508.Node) gtk.AccessibleRole {
     return .group;
 }
 
+/// How many items the set that a node is in has. Orca takes the size of a list
+/// that has none from what's around the list, so a list gets its own.
+fn setSize(node: *const osc508.Node, by_id: *const Nodes) ?u32 {
+    if (node.size) |size| return size;
+    const item = if (std.mem.eql(u8, node.role, "list"))
+        "listitem"
+    else if (std.mem.eql(u8, node.role, "listbox"))
+        "option"
+    else
+        return null;
+    var items: Items = .{};
+    items.add(node, by_id, item);
+    return @max(items.count, items.size);
+}
+
+/// The items of a list that are shown, and the largest size they say it has.
+/// An item can be in a group, but what's in an item is something else's.
+const Items = struct {
+    count: u32 = 0,
+    size: u32 = 0,
+
+    fn add(self: *Items, node: *const osc508.Node, by_id: *const Nodes, item: []const u8) void {
+        for (node.children) |id| {
+            const child = by_id.get(id) orelse continue;
+            if (child.hidden) continue;
+            if (std.mem.eql(u8, child.role, item)) {
+                self.count += 1;
+                self.size = @max(self.size, child.size orelse 0);
+            } else if (std.mem.eql(u8, child.role, "group") or std.mem.eql(u8, child.role, "generic")) {
+                self.add(child, by_id, item);
+            }
+        }
+    }
+};
+
 /// Whether this is a password field, or another whose text is a secret.
 fn isSecret(node: *const osc508.Node) bool {
     return node.protected and platformRole(node) == .text_box;
@@ -989,6 +1025,7 @@ pub const SemanticNode = extern struct {
         label: ?[]const u8,
         description: ?[]const u8,
         text: []const u8,
+        size: ?u32,
         accepts: osc508.Accepts,
     ) void {
         const alloc = Application.default().allocator();
@@ -1036,7 +1073,7 @@ pub const SemanticNode = extern struct {
 
         // Relations.
         setIntRelation(acc, .pos_in_set, node.pos);
-        setIntRelation(acc, .set_size, node.size);
+        setIntRelation(acc, .set_size, size);
         setIntRelation(acc, .row_count, node.rows);
         setIntRelation(acc, .col_count, node.cols);
         setIntRelation(acc, .row_index, node.row);
@@ -1891,6 +1928,41 @@ test "names and descriptions come from other nodes when there's no text" {
     try testing.expectEqualStrings("Fruit", (try platformLabel(alloc, &nodes[4], &tree.by_id)).?);
     try testing.expectEqualStrings("Fresh", (try platformDescription(alloc, &nodes[4], &tree.by_id)).?);
     try testing.expectEqual(null, try platformLabel(alloc, &nodes[5], &tree.by_id));
+}
+
+test "the size of a list" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "group", .children = &.{ 2, 10, 14, 20, 30, 40 } },
+        .{ .id = 2, .role = "list", .children = &.{ 3, 4, 5 } },
+        .{ .id = 3, .role = "listitem", .pos = 1, .size = 3 },
+        .{ .id = 4, .role = "listitem", .pos = 2, .size = 3, .children = &.{7} },
+        .{ .id = 5, .role = "listitem", .pos = 3, .size = 3 },
+        .{ .id = 7, .role = "list", .children = &.{ 8, 9 } },
+        .{ .id = 8, .role = "listitem" },
+        .{ .id = 9, .role = "listitem" },
+        .{ .id = 10, .role = "list", .size = 9, .children = &.{11} },
+        .{ .id = 11, .role = "listitem" },
+        .{ .id = 14, .role = "list" },
+        .{ .id = 20, .role = "listbox", .children = &.{ 21, 22 } },
+        .{ .id = 21, .role = "option", .pos = 5, .size = 400 },
+        .{ .id = 22, .role = "option", .pos = 6, .size = 400 },
+        .{ .id = 30, .role = "listbox", .children = &.{ 31, 32 } },
+        .{ .id = 31, .role = "group", .children = &.{ 33, 34 } },
+        .{ .id = 32, .role = "group", .children = &.{ 35, 36 } },
+        .{ .id = 33, .role = "option", .size = 2 },
+        .{ .id = 34, .role = "option", .size = 2 },
+        .{ .id = 35, .role = "option" },
+        .{ .id = 36, .role = "option", .hidden = true },
+        .{ .id = 40, .role = "menu", .children = &.{41} },
+        .{ .id = 41, .role = "menuitem" },
+    };
+    const tree: TestTree = try .init(arena.allocator(), &nodes);
+    const want = [_]struct { u32, ?u32 }{
+        .{ 2, 3 }, .{ 4, 3 }, .{ 7, 2 }, .{ 8, null }, .{ 10, 9 }, .{ 14, 0 }, .{ 20, 400 }, .{ 30, 3 }, .{ 40, null },
+    };
+    for (want) |w| try testing.expectEqual(w[1], setSize(tree.by_id.get(w[0]).?, &tree.by_id));
 }
 
 test "nodes that need a widget for their actions" {
