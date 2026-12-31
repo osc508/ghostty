@@ -1169,6 +1169,15 @@ struct SemanticTreeTests {
         #expect(!button.accessibilityPerformPress() && button.accessibilityCustomActions() == nil)
     }
 
+    @Test func pressingWhatOnlyTakesTheFocusFocusesIt() throws {
+        try show([node(1, "group", ["children": [2, 3]]),
+                  node(2, "textbox", ["label": "Name", "actions": ["focus"]]), node(3, "textbox", ["label": "City"])])
+        let press = #selector(NSAccessibilityElement.accessibilityPerformPress)
+        #expect(try element(2).isAccessibilitySelectorAllowed(press) && !element(3).isAccessibilitySelectorAllowed(press))
+        #expect(try element(2).accessibilityPerformPress())
+        #expect(program.performed.map(\.1) == [#"{"do":"focus"}"#])
+    }
+
     @Test func textOffsetsAreConverted() throws {
         try show([node(1, "textbox", ["multiline": true, "value": "a👻b\ncd", "sel": ["anchor": 5, "focus": 2], "actions": ["set_selection"]])])
         let field = try element(1)

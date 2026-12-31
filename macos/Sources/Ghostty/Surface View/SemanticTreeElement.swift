@@ -414,7 +414,12 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
 
     // MARK: Actions
 
-    override func accessibilityPerformPress() -> Bool { perform("click") }
+    /// A press is also how to get into something that can only take the focus,
+    /// such as a text field. Browsers do the same. VoiceOver's cursor alone
+    /// doesn't move the program's focus.
+    private var press: String { !accepts("click") && accepts("focus") ? "focus" : "click" }
+
+    override func accessibilityPerformPress() -> Bool { perform(press) }
     override func accessibilityPerformPick() -> Bool { perform("click") }
     override func accessibilityPerformIncrement() -> Bool { perform("increment") }
     override func accessibilityPerformDecrement() -> Bool { perform("decrement") }
@@ -454,7 +459,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     /// Only offer what the program would act on.
     override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
         switch selector {
-        case #selector(accessibilityPerformPress): return accepts("click")
+        case #selector(accessibilityPerformPress): return accepts(press)
         case #selector(accessibilityPerformPick): return accepts("click") && node.platformRole.0 == .menuItem
         case #selector(accessibilityPerformIncrement): return accepts("increment")
         case #selector(accessibilityPerformDecrement): return accepts("decrement")
