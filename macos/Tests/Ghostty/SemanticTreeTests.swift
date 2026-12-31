@@ -161,6 +161,22 @@ struct SemanticTreeTests {
         #expect(posted(.uiElementDestroyed, on: list))
     }
 
+    @Test func codeIsNamedAfterItsText() throws {
+        let code = "make\nmake install"
+        try show([node(1, "document", ["children": [2, 3, 4, 5, 6, 7]]),
+                  node(2, "code", ["value": code]),
+                  node(3, "code", ["label": "Install", "value": code]),
+                  node(4, "code", ["label": code, "value": code]),
+                  node(5, "code", ["label": "Editor", "value": code, "sel": ["anchor": 0, "focus": 0]]),
+                  node(6, "code", ["label": "Key", "value": "hunter2", "protected": true]),
+                  node(7, "note", ["value": code])], focus: 2)
+        let labels = try (2...7).map { try element($0).accessibilityLabel() }
+        #expect(labels == [code, "Install, \(code)", code, "Editor", "Key", nil])
+        // Its text can still be read by character and line.
+        #expect(try element(2).accessibilityValue() as? String == code)
+        #expect(try element(2).accessibilityNumberOfCharacters() == code.utf16.count)
+    }
+
     @Test func optionsSayTheirNameAndWhetherTheyAreChecked() throws {
         try show([node(1, "listbox", ["children": [2, 3]]),
                   node(2, "option", ["label": "Basil", "checked": false, "selected": true]), node(3, "option", ["label": "Thyme"])], focus: 2)
