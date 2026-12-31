@@ -677,6 +677,19 @@ struct SemanticTreeTests {
         #expect(try show("A number") == [invalid])
     }
 
+    /// It isn't said when it changes, so it would be old news.
+    @Test(arguments: ["code", "note", "log", "timer"])
+    func aNewNameComesWithoutTheText(role: String) throws {
+        let wait = keepTime()
+        func show(_ name: String, _ text: String) throws -> [String] {
+            try self.show([node(1, "group", ["children": [2]]), node(2, role, ["label": name, "value": text])], focus: 2)
+            return program.announced + wait(10)
+        }
+        _ = try show("Build", "0:01")
+        #expect(try show("Build", "0:02") == [])
+        #expect(try show("Tests", "0:02") == ["Tests"])
+    }
+
     @Test func aNewNameComesWithADescriptionFromOthers() throws {
         let wait = keepTime()
         func show(_ name: String, _ hint: String) throws {
