@@ -357,6 +357,60 @@ struct SemanticCells: Decodable, Equatable {
         }
     }
 
+    /// The lines that a program has printed since the text was `old`, or none if
+    /// that's not what happened. What's on the cursor's line is left to the
+    /// screen reader, since that's mostly what the user types.
+    func output(since old: SemanticCells) -> [String] {
+        guard let caret, let oldCaret = old.caret, text != old.text else { return [] }
+        let before = old.text.components(separatedBy: "\n"), after = text.components(separatedBy: "\n")
+        let from = old.row(of: oldCaret), to = row(of: caret)
+        // Output ends at the cursor. Programs that fill the screen have more below.
+        guard before.indices.contains(from), after.indices.contains(to),
+              before[(from + 1)...].allSatisfy(\.isBlank), after[(to + 1)...].allSatisfy(\.isBlank) else { return [] }
+        let line = before[from]
+        for scrolled in 0...from {
+            let start = from - scrolled
+            guard start < after.count, before[scrolled..<from].elementsEqual(after[..<start]) else { continue }
+            let continues = !line.isBlank && after[start].hasPrefix(line)
+            guard continues || !before[scrolled..<from].allSatisfy(\.isBlank) else { continue }
+            guard start < to else { return [] }
+            // A line that was drawn over, such as a percentage, is news.
+            return printed(after[(start + (after[start].hasPrefix(line) && !line.isBlank ? 1 : 0))...to], after: line)
+        }
+        // Nothing is left of what was there. Either a lot was printed or the
+        // program draws the same screen again with other numbers.
+        if caret == oldCaret || (from == to && column(of: caret) == old.column(of: oldCaret)), isMostly(old) { return [] }
+        return printed(after[...to], after: line)
+    }
+
+    /// Without blank lines, and without a prompt that's the same as before.
+    private func printed(_ lines: ArraySlice<String>, after old: String) -> [String] {
+        guard let last = lines.last else { return [] }
+        // A typed letter that starts a new line isn't output either.
+        let prompt = last.trimmingCharacters(in: .whitespaces)
+        let isKnown = prompt.count < 2 || (old.hasPrefix(last) && !last.isBlank)
+        return (isKnown ? lines.dropLast() : lines).filter { !$0.isBlank }
+    }
+
+    private func isMostly(_ old: SemanticCells) -> Bool {
+        var same = 0, all = 0
+        for (a, b) in zip(old.text.components(separatedBy: "\n"), text.components(separatedBy: "\n")) {
+            for (x, y) in zip(a, b) where x != " " || y != " " {
+                all += 1
+                if x == y { same += 1 }
+            }
+        }
+        return all > 0 && same * 2 >= all
+    }
+
+    private func row(of caret: Int) -> Int {
+        text.unicodeScalars.prefix(caret).reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+    }
+
+    private func column(of caret: Int) -> Int {
+        text.unicodeScalars.prefix(caret).reversed().prefix { $0 != "\n" }.count
+    }
+
     /// The cells of the screen around a range of the text. There's always at
     /// least one, so that an empty range has a place too.
     func area(of range: NSRange) -> (col: Int, row: Int, cols: Int, rows: Int) {
@@ -390,6 +444,64 @@ struct SemanticCells: Decodable, Equatable {
         if let found { return (col + found.cols.lowerBound, row + found.lines.lowerBound, found.cols.count, found.lines.count) }
         let at = place ?? (next, line)
         return (col + at.col, row + at.line, 1, 1)
+    }
+}
+
+private extension String {
+    var isBlank: Bool { allSatisfy(\.isWhitespace) }
+}
+
+/// Decides when to say what a program has printed. Programs can print far faster
+/// than anyone can listen, so lines are gathered until there's a pause, and only
+/// the last of them are said.
+struct SemanticOutput {
+    /// How long nothing has to come before it's said.
+    static let pause: TimeInterval = 0.2
+    /// How long to gather if it doesn't stop.
+    static let most: TimeInterval = 1
+    /// About a screenful.
+    static let longest = 1000
+    /// How many characters a screen reader says in a second, more or less.
+    static let pace = 20.0
+
+    private(set) var lines: [String] = []
+    private var since: TimeInterval = 0
+    private var busyUntil = -TimeInterval.infinity
+    /// Changes with everything that's added, so that a timer knows if it's the last one.
+    private(set) var version = 0
+
+    mutating func add(_ new: [String], now: TimeInterval) {
+        if lines.isEmpty { since = now }
+        lines += new
+        while lines.count > 1, lines.reduce(0, { $0 + $1.count + 1 }) > Self.longest { lines.removeFirst() }
+        version += 1
+    }
+
+    /// How long to wait for the end. A key stops what's being said.
+    func delay(now: TimeInterval, sinceKey: TimeInterval) -> TimeInterval {
+        max(Self.pause, now - sinceKey > saidAt ? 0 : busyUntil - now)
+    }
+
+    /// Whether it has been long enough, although there's more to come.
+    func isDue(now: TimeInterval, sinceKey: TimeInterval) -> Bool {
+        !lines.isEmpty && now - since >= Self.most && (now >= busyUntil || now - sinceKey > saidAt)
+    }
+
+    private(set) var saidAt = -TimeInterval.infinity
+
+    mutating func take(now: TimeInterval) -> String {
+        let text = String(lines.joined(separator: "\n").suffix(Self.longest))
+        if !lines.isEmpty {
+            saidAt = now
+            busyUntil = now + Double(text.count) / Self.pace
+        }
+        drop()
+        return text
+    }
+
+    mutating func drop() {
+        lines = []
+        version += 1
     }
 }
 
@@ -629,6 +741,11 @@ class SemanticTreePresenter {
     /// What the platform was told about last.
     private var toldCells: [UInt32: (element: SemanticTreeElement, cells: SemanticCells)] = [:]
     private var checkingCells = false
+    /// What was printed in the focused node and hasn't been said.
+    private var output = SemanticOutput()
+    private weak var outputElement: SemanticTreeElement?
+    /// What the program itself had announced lately.
+    private var announced: [(text: String, at: TimeInterval)] = []
     private var refreshing = false
     private var queried = false
     private var voiceOverObserver: NSKeyValueObservation?
@@ -937,6 +1054,10 @@ class SemanticTreePresenter {
         cells = [:]
         let told = toldCells
         toldCells = [:]
+        // Someone who arrives here hears all of the text anyway.
+        let arrived = focused !== outputElement
+        if arrived { output.drop() }
+        outputElement = focused
         for id in shown {
             guard let element = elements[id], let new = cells(of: element.node) else { continue }
             toldCells[id] = (element, new)
@@ -948,7 +1069,35 @@ class SemanticTreePresenter {
             // the text is the same.
             if moved || new.text != old.cells.text { post(element, .valueChanged, nil) }
             if moved { post(element, .selectedTextChanged, nil) }
+            if element === focused, !arrived { gather(new.output(since: old.cells)) }
         }
+    }
+
+    /// VoiceOver only says by itself what's printed in Terminal.app. Anywhere else
+    /// it goes to the new place of the cursor, which is after the output.
+    private func gather(_ lines: [String]) {
+        guard surfaceIsFocused else { return output.drop() }
+        if !lines.isEmpty { output.add(lines, now: now()) }
+        guard !output.lines.isEmpty else { return }
+        if output.isDue(now: now(), sinceKey: sinceKey()) { return sayOutput() }
+        guard !lines.isEmpty else { return }
+        later(output.delay(now: now(), sinceKey: sinceKey())) { [weak self, version = output.version] in
+            guard let self, output.version == version else { return }
+            sayOutput()
+        }
+    }
+
+    private func sayOutput() {
+        guard let element = outputElement, element === focused else { return output.drop() }
+        // What comes after a key takes over from the echo. The rest waits its turn.
+        let first = now() - sinceKey() > output.saidAt
+        let text = output.take(now: now())
+        func words(_ text: String) -> [Substring] { text.split(whereSeparator: \.isWhitespace) }
+        let isAnnounced = announced.contains { now() - $0.at < 2 && words($0.text) == words(text) }
+        guard !text.isEmpty, !isAnnounced else { return }
+        announce(text, assertive: first)
+        // The same command can print the same again.
+        announced.removeLast()
     }
 
     // MARK: Actions
@@ -1446,6 +1595,7 @@ class SemanticTreePresenter {
 
     /// Only the surface in use gets to speak.
     private func announce(_ text: String, assertive: Bool) {
+        announced = announced.filter { now() - $0.at < 2 } + [(text, now())]
         guard surfaceIsFocused, let window = view?.window else { return }
         spokeAt = now()
         let priority: NSAccessibilityPriorityLevel = assertive ? .high : .medium

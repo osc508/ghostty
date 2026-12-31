@@ -1530,6 +1530,136 @@ struct SemanticTreeTests {
         #expect(program.announced.isEmpty)
     }
 
+    @Test func printedLinesAreFound() throws {
+        /// `^` is the cursor.
+        func read(_ text: String) throws -> SemanticCells {
+            let caret = text.unicodeScalars.firstIndex(of: "^").map { text.unicodeScalars.distance(from: text.unicodeScalars.startIndex, to: $0) }
+            let plain = text.replacingOccurrences(of: "^", with: "")
+            return try JSONDecoder().decode(SemanticCells.self, from: Data(try cells(plain, caret: caret).utf8))
+        }
+        func output(_ old: String, _ new: String) throws -> [String] { try read(new).output(since: read(old)) }
+
+        #expect(try output("$ ls^\n\n\n", "$ ls\na.txt\nb.txt\n$ ^") == ["a.txt", "b.txt"])
+        // Typing, deleting, moving, and a command without output.
+        #expect(try output("$ l^\n\n", "$ ls^\n\n") == [])
+        #expect(try output("$ ls^\n\n", "$ l^\n\n") == [])
+        #expect(try output("$ ls^\n\n", "$ l^s\n\n") == [])
+        #expect(try output("$ true^\n\n", "$ true\n$ ^\n") == [])
+        // A command that goes on on the next row.
+        #expect(try output("$ echo^\n\n", "$ echo\nx^\n") == [])
+        // Clearing the screen.
+        #expect(try output("$ ls\na.txt\n$ ^", "$ ^\n\n") == [])
+        // The pane scrolls, a little and past all of it.
+        #expect(try output("$ ls\na.txt\n$ pwd^", "$ pwd\n/tmp\n$ ^") == ["/tmp"])
+        #expect(try output("a\n$ seq 9^\n", "7\n8\n9\n$ ^") == ["7", "8", "9"])
+        // Line by line, and then another prompt than before.
+        #expect(try output("$ x^\n\n", "$ x\none\n^") == ["one"])
+        #expect(try output("$ x\none\n^", "one\ntwo\n^") == ["two"])
+        #expect(try output("$ x^\n\n", "$ x\nPassword: ^\n") == ["Password: "])
+        // A line that's drawn over before the next one comes.
+        #expect(try output("$ x\n50%^\n", "$ x\n100%\ndone\n^") == ["100%", "done"])
+        // Programs that fill the screen: an editor, and one that shows new numbers.
+        #expect(try output("^one\ntwo\nthree\nfile.txt", "two\n^three\nfour\nfile.txt") == [])
+        #expect(try output("cpu 10%\nmem 40%\n^", "cpu 12%\nmem 41%\n^") == [])
+        // The cursor isn't in there.
+        #expect(try output("$ x^\n\n", "$ x\none\ntwo") == [])
+    }
+
+    @Test func printedLinesAreSaid() throws {
+        var time = 100.0, keyAt = 100.0, timers: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { timers.append((time + $0, $1)) }
+        func wait(_ seconds: Double) {
+            let end = time + seconds
+            while let index = timers.indices.filter({ timers[$0].at <= end + 1e-6 }).min(by: { timers[$0].at < timers[$1].at }) {
+                let next = timers.remove(at: index)
+                time = max(time, next.at)
+                next.run()
+            }
+            time = end
+        }
+        func said() -> [String] {
+            defer { program.announced = []; program.interrupted = [] }
+            return program.announced
+        }
+        func draw(_ text: String, _ caret: Int? = nil) throws {
+            program.cells[2] = try cells(text, caret: caret ?? text.unicodeScalars.count)
+            presenter.cellsChanged()
+        }
+        func nodes(_ status: String = "") -> [[String: Any]] {
+            [node(1, "group", ["children": [2, 3, 4]]), node(2, "terminal", ["label": "Shell"]), node(3, "button", ["label": "Close"]),
+             node(4, "status", ["value": status])]
+        }
+        program.cells = [2: try cells("$ ls", caret: 4)]
+        try show(nodes(), focus: 2)
+        wait(1)
+        #expect(said() == [])
+
+        // It comes in two parts, and is said once.
+        keyAt = time
+        try draw("$ ls\na.txt\n")
+        wait(0.1)
+        try draw("$ ls\na.txt\nb.txt\n$ ")
+        wait(0.15)
+        #expect(program.announced == [])
+        wait(1)
+        #expect(program.interrupted == ["a.txt\nb.txt"])
+        #expect(said() == ["a.txt\nb.txt"])
+
+        // The same command again, right away.
+        try draw("$ ")
+        wait(0.1)
+        keyAt = time
+        try draw("$ ls\na.txt\nb.txt\n$ ")
+        wait(0.3)
+        #expect(said() == ["a.txt\nb.txt"])
+
+        // Far more than anyone can listen to: some of it, now and then.
+        try draw("$ yes")
+        keyAt = time
+        for i in 0..<400 {
+            try draw((i..<(i + 8)).map { "line \($0) of a long log" }.joined(separator: "\n") + "\n")
+            wait(0.05)
+        }
+        wait(60)
+        #expect(program.interrupted.count == 1)
+        let flood = said()
+        #expect((2...4).contains(flood.count), "\(flood.count)")
+        #expect(flood.allSatisfy { $0.count <= SemanticOutput.longest })
+        #expect(flood.last?.hasSuffix("line 406 of a long log") == true)
+
+        // The program says it itself.
+        try draw("$ ")
+        wait(1)
+        try show(nodes(), focus: 2)
+        try draw("$ x\nSaved it\n$ ")
+        try show(nodes("Saved it"), focus: 2)
+        wait(1)
+        #expect(said() == ["Saved it"])
+
+        // Nobody is there: in the program, or in the window.
+        try show(nodes("Saved it"), focus: 3)
+        wait(1)
+        program.announced = []
+        try draw("$ x\nSaved it\n$ y\nnews\n$ ")
+        wait(1)
+        #expect(said() == [])
+        // It's read as a whole when the focus gets there.
+        try show(nodes("Saved it"), focus: 2)
+        wait(1)
+        #expect(said() == [])
+        try draw("$ z\nmore\n$ ")
+        try show(nodes("Saved it"), focus: 3)
+        wait(1)
+        #expect(said() == [])
+        try show(nodes("Saved it"), focus: 2)
+        program.isFocused = false
+        try draw("$ z\nmore\n$ q\nagain\n$ ")
+        wait(1)
+        #expect(said() == [])
+    }
+
     @Test func cellsAreOnlyReadWhenTheyAreShown() throws {
         program.cells = [2: try cells("secret", caret: 1)]
         func shell(_ fields: [String: Any]) throws -> SemanticTreeElement {
