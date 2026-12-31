@@ -379,29 +379,32 @@ struct SemanticCells: Decodable, Equatable {
         }
     }
 
-    /// The lines that a program has printed since the text was `old`, or none if
-    /// that's not what happened. What's on the cursor's line is left to the
-    /// screen reader, since that's mostly what the user types.
-    func output(since old: SemanticCells) -> [String] {
-        guard let caret, let oldCaret = old.caret, text != old.text else { return [] }
+    /// The lines that a program has printed since the text was `old`, or nil if
+    /// that's not what happened. It's empty if the cursor only went on to a new
+    /// line. What's on the cursor's line is left to the screen reader, since
+    /// that's mostly what the user types.
+    func output(since old: SemanticCells) -> [String]? {
+        guard let caret, let oldCaret = old.caret, text != old.text else { return nil }
         let before = old.text.components(separatedBy: "\n"), after = text.components(separatedBy: "\n")
         let from = old.row(of: oldCaret), to = row(of: caret)
         // Output ends at the cursor. Programs that fill the screen have more below.
         guard before.indices.contains(from), after.indices.contains(to),
-              before[(from + 1)...].allSatisfy(\.isBlank), after[(to + 1)...].allSatisfy(\.isBlank) else { return [] }
+              before[(from + 1)...].allSatisfy(\.isBlank), after[(to + 1)...].allSatisfy(\.isBlank) else { return nil }
+        // Nothing but the cursor's line is another one, so that's typing.
+        guard from != to || before[..<from] != after[..<to] else { return nil }
         let line = before[from]
         for scrolled in 0...from {
             let start = from - scrolled
             guard start < after.count, before[scrolled..<from].elementsEqual(after[..<start]) else { continue }
             let continues = !line.isBlank && after[start].hasPrefix(line)
             guard continues || !before[scrolled..<from].allSatisfy(\.isBlank) else { continue }
-            guard start < to else { return [] }
+            guard start < to else { return nil }
             // A line that was drawn over, such as a percentage, is news.
             return printed(after[(start + (after[start].hasPrefix(line) && !line.isBlank ? 1 : 0))...to], after: line)
         }
         // Nothing is left of what was there. Either a lot was printed or the
         // program draws the same screen again with other numbers.
-        if caret == oldCaret || (from == to && column(of: caret) == old.column(of: oldCaret)), isMostly(old) { return [] }
+        if caret == oldCaret || (from == to && column(of: caret) == old.column(of: oldCaret)), isMostly(old) { return nil }
         return printed(after[...to], after: line)
     }
 
@@ -484,16 +487,18 @@ struct SemanticOutput {
     /// About a screenful.
     static let longest = 1000
     /// How many characters a screen reader says in a second, more or less.
-    static let pace = 20.0
+    static let pace = 15.0
 
     private(set) var lines: [String] = []
     private var since: TimeInterval = 0
+    private(set) var addedAt = -TimeInterval.infinity
     private var busyUntil = -TimeInterval.infinity
     /// Changes with everything that's added, so that a timer knows if it's the last one.
     private(set) var version = 0
 
     mutating func add(_ new: [String], now: TimeInterval) {
         if lines.isEmpty { since = now }
+        addedAt = now
         lines += new
         while lines.count > 1, lines.reduce(0, { $0 + $1.count + 1 }) > Self.longest { lines.removeFirst() }
         version += 1
@@ -510,6 +515,11 @@ struct SemanticOutput {
     }
 
     private(set) var saidAt = -TimeInterval.infinity
+
+    /// Whether it's still being said, more or less. A key stops it.
+    func isBeingSaid(now: TimeInterval, sinceKey: TimeInterval) -> Bool {
+        now < busyUntil && now - sinceKey <= saidAt
+    }
 
     mutating func take(now: TimeInterval) -> String {
         let text = String(lines.joined(separator: "\n").suffix(Self.longest))
@@ -766,6 +776,8 @@ class SemanticTreePresenter {
     /// What was printed in the focused node and hasn't been said.
     private var output = SemanticOutput()
     private weak var outputElement: SemanticTreeElement?
+    /// Whether the platform still has to be told that the cursor went on to a new line.
+    private var isHeld = false
     /// What the program itself had announced lately.
     private var announced: [(text: String, at: TimeInterval)] = []
     private var refreshing = false
@@ -1068,7 +1080,10 @@ class SemanticTreePresenter {
         toldCells = [:]
         // Someone who arrives here hears all of the text anyway.
         let arrived = focused !== outputElement
-        if arrived { output.drop() }
+        if arrived {
+            output.drop()
+            isHeld = false
+        }
         outputElement = focused
         for id in shown {
             guard let element = elements[id], let new = cells(of: element.node) else { continue }
@@ -1077,22 +1092,49 @@ class SemanticTreePresenter {
             // A program can also scroll its text under a cursor that stays where it
             // is, which is a move to another line for whoever is listening.
             let moved = new.caret != nil && (new.caret != old.cells.caret || new.caretLine != old.cells.caretLine)
+            let printed = element === focused && !arrived && surfaceIsFocused ? new.output(since: old.cells) : nil
+            // VoiceOver reads what's between the old place of the cursor and the
+            // new one. After lines have scrolled, that's a piece of some other line.
+            // So it's told together with the announcement, which cuts that off.
+            if let printed {
+                isHeld = true
+                gather(printed)
+                continue
+            }
+            guard moved || new.text != old.cells.text else { continue }
+            // The prompt often comes while the last line is being said, and going
+            // there would cut that off.
+            if element === focused, surfaceIsFocused, output.isBeingSaid(now: now(), sinceKey: sinceKey()) {
+                if !isHeld {
+                    isHeld = true
+                    gather([])
+                }
+                continue
+            }
+            if element === focused, isHeld {
+                // The prompt can come a moment after the lines before it.
+                if !output.lines.isEmpty, now() - sinceKey() < output.addedAt { continue }
+                // Someone types already, and VoiceOver would read the piece instead.
+                isHeld = false
+                post(element, .valueChanged, nil)
+                post(element, .selectedTextChanged, nil)
+                let before = old.cells.caretLine ?? "", line = new.caretLine ?? ""
+                let typed = line.hasPrefix(before) ? line.dropFirst(before.count).trimmingCharacters(in: .whitespaces) : ""
+                if !typed.isEmpty { say(typed) }
+                continue
+            }
             // VoiceOver says nothing about a move without the first of these, even if
             // the text is the same.
-            if moved || new.text != old.cells.text { post(element, .valueChanged, nil) }
+            post(element, .valueChanged, nil)
             if moved { post(element, .selectedTextChanged, nil) }
-            if element === focused, !arrived { gather(new.output(since: old.cells)) }
         }
     }
 
     /// VoiceOver only says by itself what's printed in Terminal.app. Anywhere else
     /// it goes to the new place of the cursor, which is after the output.
     private func gather(_ lines: [String]) {
-        guard surfaceIsFocused else { return output.drop() }
-        if !lines.isEmpty { output.add(lines, now: now()) }
-        guard !output.lines.isEmpty else { return }
+        output.add(lines, now: now())
         if output.isDue(now: now(), sinceKey: sinceKey()) { return sayOutput() }
-        guard !lines.isEmpty else { return }
         later(output.delay(now: now(), sinceKey: sinceKey())) { [weak self, version = output.version] in
             guard let self, output.version == version else { return }
             sayOutput()
@@ -1103,12 +1145,31 @@ class SemanticTreePresenter {
         guard let element = outputElement, element === focused else { return output.drop() }
         // What comes after a key takes over from the echo. The rest waits its turn.
         let first = now() - sinceKey() > output.saidAt
-        let text = output.take(now: now())
+        var text = output.take(now: now())
+        // Nothing was printed but another prompt, so the program before it is done.
+        // If there isn't one, the program is running and the user may type. VoiceOver
+        // has to know where the cursor is by then, or it reads the piece instead of
+        // the first letter. A space is what it says for an empty line.
+        if text.isEmpty, isHeld {
+            text = cells(of: element.node)?.caretLine?.trimmingCharacters(in: .whitespaces) ?? ""
+            if text.isEmpty { text = " " }
+        }
         func words(_ text: String) -> [Substring] { text.split(whereSeparator: \.isWhitespace) }
         let isAnnounced = announced.contains { now() - $0.at < 2 && words($0.text) == words(text) }
         guard !text.isEmpty, !isAnnounced else { return }
-        announce(text, assertive: first)
-        // The same command can print the same again.
+        let wasHeld = isHeld
+        if isHeld {
+            isHeld = false
+            post(element, .valueChanged, nil)
+            post(element, .selectedTextChanged, nil)
+        }
+        say(text, assertive: first || wasHeld)
+    }
+
+    /// The same command can print the same again, so this isn't remembered as
+    /// something that the program announced.
+    private func say(_ text: String, assertive: Bool = true) {
+        announce(text, assertive: assertive)
         announced.removeLast()
     }
 

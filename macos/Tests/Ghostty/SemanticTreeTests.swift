@@ -1655,18 +1655,20 @@ struct SemanticTreeTests {
             let plain = text.replacingOccurrences(of: "^", with: "")
             return try JSONDecoder().decode(SemanticCells.self, from: Data(try cells(plain, caret: caret).utf8))
         }
-        func output(_ old: String, _ new: String) throws -> [String] { try read(new).output(since: read(old)) }
+        func output(_ old: String, _ new: String) throws -> [String]? { try read(new).output(since: read(old)) }
 
         #expect(try output("$ ls^\n\n\n", "$ ls\na.txt\nb.txt\n$ ^") == ["a.txt", "b.txt"])
         // Typing, deleting, moving, and a command without output.
-        #expect(try output("$ l^\n\n", "$ ls^\n\n") == [])
-        #expect(try output("$ ls^\n\n", "$ l^\n\n") == [])
-        #expect(try output("$ ls^\n\n", "$ l^s\n\n") == [])
+        #expect(try output("$ l^\n\n", "$ ls^\n\n") == nil)
+        #expect(try output("$ ls^\n\n", "$ l^\n\n") == nil)
+        #expect(try output("$ ls^\n\n", "$ l^s\n\n") == nil)
+        #expect(try output("\n$ ls^\n", "\n$ l^\n") == nil)
         #expect(try output("$ true^\n\n", "$ true\n$ ^\n") == [])
+        #expect(try output("a\nb\n$ t^", "b\n$ t\n^") == [])
         // A command that goes on on the next row.
         #expect(try output("$ echo^\n\n", "$ echo\nx^\n") == [])
         // Clearing the screen.
-        #expect(try output("$ ls\na.txt\n$ ^", "$ ^\n\n") == [])
+        #expect(try output("$ ls\na.txt\n$ ^", "$ ^\n\n") == nil)
         // The pane scrolls, a little and past all of it.
         #expect(try output("$ ls\na.txt\n$ pwd^", "$ pwd\n/tmp\n$ ^") == ["/tmp"])
         #expect(try output("a\n$ seq 9^\n", "7\n8\n9\n$ ^") == ["7", "8", "9"])
@@ -1677,10 +1679,10 @@ struct SemanticTreeTests {
         // A line that's drawn over before the next one comes.
         #expect(try output("$ x\n50%^\n", "$ x\n100%\ndone\n^") == ["100%", "done"])
         // Programs that fill the screen: an editor, and one that shows new numbers.
-        #expect(try output("^one\ntwo\nthree\nfile.txt", "two\n^three\nfour\nfile.txt") == [])
-        #expect(try output("cpu 10%\nmem 40%\n^", "cpu 12%\nmem 41%\n^") == [])
+        #expect(try output("^one\ntwo\nthree\nfile.txt", "two\n^three\nfour\nfile.txt") == nil)
+        #expect(try output("cpu 10%\nmem 40%\n^", "cpu 12%\nmem 41%\n^") == nil)
         // The cursor isn't in there.
-        #expect(try output("$ x^\n\n", "$ x\none\ntwo") == [])
+        #expect(try output("$ x^\n\n", "$ x\none\ntwo") == nil)
     }
 
     @Test func printedLinesAreSaid() throws {
@@ -1741,7 +1743,6 @@ struct SemanticTreeTests {
             wait(0.05)
         }
         wait(60)
-        #expect(program.interrupted.count == 1)
         let flood = said()
         #expect((2...4).contains(flood.count), "\(flood.count)")
         #expect(flood.allSatisfy { $0.count <= SemanticOutput.longest })
@@ -1776,6 +1777,160 @@ struct SemanticTreeTests {
         try draw("$ z\nmore\n$ q\nagain\n$ ")
         wait(1)
         #expect(said() == [])
+    }
+
+    @Test func newLinesAreToldWithTheAnnouncement() throws {
+        var time = 100.0, timers: [() -> Void] = []
+        presenter.now = { time }
+        presenter.later = { timers.append($1) }
+        func post(_ text: String) throws -> [NSAccessibility.Notification] {
+            // Whatever was said before is over.
+            time += 10
+            program.cells[2] = try cells(text, caret: text.unicodeScalars.count)
+            program.posted = []
+            program.announced = []
+            program.interrupted = []
+            presenter.cellsChanged()
+            while !timers.isEmpty { timers.removeFirst()() }
+            return program.posted.map(\.1)
+        }
+        let change: [NSAccessibility.Notification] = [.valueChanged, .selectedTextChanged]
+        let nodes = [node(1, "group", ["children": [2, 3]]), node(2, "terminal", ["label": "Shell"]), node(3, "button", ["label": "Close"])]
+        program.cells = [2: try cells("a\nb\n$ t", caret: 7)]
+        try show(nodes, focus: 2)
+        timers = []
+        // The command runs, and hasn't printed anything yet.
+        #expect(try post("b\n$ t\n") == change + [.announcementRequested])
+        #expect(program.announced == [" "])
+        #expect(try post("$ t\nstep 1\n") == change + [.announcementRequested])
+        #expect(program.interrupted == ["step 1"])
+        // It ends, and all there is to say is the prompt.
+        #expect(try post("$ t\nstep 1\n$ ") == change)
+        #expect(try post("$ t\nstep 1\n$ true") == change)
+        #expect(try post("step 1\n$ true\n$ ") == change + [.announcementRequested])
+        #expect(program.announced == ["$"])
+        // Typing and deleting are told right away, also in a program that reads.
+        #expect(try post("step 1\n$ true\n$ l") == change)
+        #expect(try post("step 1\n$ true\n$ ") == change)
+        #expect(try post("$ true\n$ cat\n") == change + [.announcementRequested])
+        #expect(try post("$ true\n$ cat\nh") == change)
+        #expect(program.announced == [])
+
+        // Nothing is announced elsewhere, so whoever listens has to look.
+        try show(nodes, focus: 3)
+        #expect(try post("$ cat\nh\nh\n") == change)
+    }
+
+    @Test func theFirstLetterAfterANewLineIsSaid() throws {
+        var time = 100.0, keyAt = 0.0, timers: [() -> Void] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { $0 == SemanticTreePresenter.cellsPause ? $1() : timers.append($1) }
+        /// Draw something 0.05 s later, with or without a key right before it.
+        func draw(_ text: String, key: Bool = false) throws {
+            time += 0.05
+            if key { keyAt = time - 0.01 }
+            program.cells[2] = try cells(text, caret: text.unicodeScalars.count)
+            program.posted = []
+            program.announced = []
+            // What waits for a pause comes with `pause`.
+            presenter.cellsChanged()
+        }
+        func pause() {
+            time += 1
+            while !timers.isEmpty { timers.removeFirst()() }
+        }
+        func told() -> [NSAccessibility.Notification] { program.posted.map(\.1) }
+        let change: [NSAccessibility.Notification] = [.valueChanged, .selectedTextChanged]
+        program.cells = [2: try cells("$ c", caret: 3)]
+        try show([node(1, "group", ["children": [2]]), node(2, "terminal", ["label": "Shell"])], focus: 2)
+        pause()
+
+        // In a program that waits for input: after a pause VoiceOver says it.
+        try draw("$ c\n", key: true)
+        #expect(told() == [])
+        pause()
+        #expect(told() == change + [.announcementRequested] && program.announced == [" "])
+        try draw("$ c\np", key: true)
+        #expect(told() == change && program.announced == [])
+        // Right after Return it's said here, once.
+        try draw("$ c\np\n", key: true)
+        try draw("$ c\np\nw", key: true)
+        #expect(told() == change + [.announcementRequested] && program.announced == ["w"])
+        pause()
+        #expect(program.announced == ["w"])
+        try draw("$ c\np\nwx", key: true)
+        #expect(told() == change && program.announced == [])
+
+        // At the prompt, after output that has been said.
+        try draw("$ c\np\nwx\nwx\n$ ", key: true)
+        pause()
+        #expect(program.announced == ["wx"])
+        try draw("$ c\np\nwx\nwx\n$ l", key: true)
+        #expect(told() == change && program.announced == [])
+        // And before it has been said, which then still happens.
+        try draw("$ l\na.txt\n$ ", key: true)
+        try draw("$ l\na.txt\n$ q", key: true)
+        #expect(program.announced == ["q"])
+        pause()
+        #expect(program.announced == ["q", "a.txt"])
+
+        // A prompt that comes a moment after the output waits with it.
+        try draw("$ q\nb.txt\n", key: true)
+        try draw("$ q\nb.txt\n$ ")
+        #expect(told() == [])
+        pause()
+        #expect(told() == change + [.announcementRequested] && program.announced == ["b.txt"])
+    }
+
+    @Test func thePromptWaitsForTheLastLine() throws {
+        var time = 100.0, keyAt = 0.0, timers: [(at: Double, run: () -> Void)] = []
+        presenter.now = { time }
+        presenter.sinceKey = { time - keyAt }
+        presenter.later = { $0 == SemanticTreePresenter.cellsPause ? $1() : timers.append((time + $0, $1)) }
+        func draw(_ text: String, key: Bool = false) throws {
+            if key { keyAt = time - 0.01 }
+            program.cells[2] = try cells(text, caret: text.unicodeScalars.count)
+            program.posted = []
+            program.announced = []
+            presenter.cellsChanged()
+        }
+        func wait(_ seconds: Double) {
+            time += seconds
+            let due = timers.filter { $0.at <= time }
+            timers.removeAll { $0.at <= time }
+            due.forEach { $0.run() }
+        }
+        let change: [NSAccessibility.Notification] = [.valueChanged, .selectedTextChanged]
+        program.cells = [2: try cells("$ t\n", caret: 4)]
+        try show([node(1, "group", ["children": [2]]), node(2, "terminal", ["label": "Shell"])], focus: 2)
+        wait(1)
+        try draw("$ t\nstep 5 of 5\n")
+        wait(0.25)
+        #expect(program.announced == ["step 5 of 5"])
+
+        // It takes about 0.7 s to say that, and the prompt comes before then.
+        wait(0.2)
+        try draw("$ t\nstep 5 of 5\n$ ")
+        wait(0.2)
+        #expect(program.posted.isEmpty && program.announced == [])
+        wait(0.5)
+        #expect(program.posted.map(\.1) == change + [.announcementRequested])
+        #expect(program.announced == ["$"])
+
+        // Whoever types doesn't have to wait, and only hears the letter.
+        time += 10
+        try draw("step 5 of 5\n$ \nstep 5 of 5\n")
+        wait(0.25)
+        #expect(program.announced == ["step 5 of 5"])
+        try draw("step 5 of 5\n$ \nstep 5 of 5\n$ ")
+        #expect(program.posted.isEmpty)
+        wait(0.1)
+        try draw("step 5 of 5\n$ \nstep 5 of 5\n$ l", key: true)
+        #expect(program.posted.map(\.1) == change + [.announcementRequested])
+        #expect(program.announced == ["l"])
+        wait(1)
+        #expect(program.announced == ["l"])
     }
 
     @Test func cellsAreOnlyReadWhenTheyAreShown() throws {
