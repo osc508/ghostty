@@ -677,6 +677,41 @@ struct SemanticTreeTests {
         #expect(try show("A number") == [invalid])
     }
 
+    /// The time is up: the button that the user is on turns from Pause into Start.
+    @Test func aStatusComesWithANewName() throws {
+        let wait = keepTime()
+        var keyAt = 0.0
+        let now = presenter.now
+        presenter.sinceKey = { now() - keyAt }
+        func show(_ name: String, _ state: String, role: String = "status") throws -> [String] {
+            try self.show([node(1, "group", ["children": [2, 3]]), node(2, "button", ["label": name]), node(3, role, ["label": state])], focus: 2)
+            return program.announced
+        }
+        for role in ["status", "alert"] {
+            _ = try show("Pause", "", role: role)
+            _ = wait(20)
+            #expect(try show("Start", "Your tea is ready", role: role) == [])
+            #expect(wait(2) == ["Start, Your tea is ready"])
+            #expect(program.interrupted.count == (role == "alert" ? 1 : 0))
+            // It's a while until the next name is said without a key press, so this doesn't wait for it.
+            #expect(try show("Again", "Cold", role: role) == ["Cold"])
+            _ = wait(20)
+        }
+        // The name can change back before it's said.
+        _ = try show("Pause", "")
+        _ = wait(20)
+        #expect(try show("Start", "Ready") == [])
+        #expect(try show("Pause", "Ready") == [])
+        #expect(wait(5) == ["Ready"])
+        // After a key press, one name comes soon after another.
+        keyAt = now()
+        _ = try show("Start", "Paused")
+        #expect(wait(0.2) == ["Start, Paused"])
+        keyAt = now()
+        #expect(try show("Pause", "Running") == [])
+        #expect(wait(1) == ["Pause, Running"])
+    }
+
     /// It isn't said when it changes, so it would be old news.
     @Test(arguments: ["code", "note", "log", "timer"])
     func aNewNameComesWithoutTheText(role: String) throws {
@@ -1392,8 +1427,8 @@ struct SemanticTreeTests {
         #expect(try show("Play", ["pressed": true]) == [])
         #expect(program.announced == ["Play"])
         program.announcements = #"[{"text":"Saved","assertive":false}]"#
-        #expect(try show("Pause", ["pressed": true]) == [])
-        #expect(program.announced == ["Saved", "Pause"])
+        // Something else that came of the key is said along with it.
+        #expect(try show("Pause", ["pressed": true]) == ["Pause, Saved"])
         program.announcements = nil
         #expect(try show("Play", ["pressed": true]) == ["Play"])
         // And the current item of a field, which would cut off the echo.

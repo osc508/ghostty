@@ -589,7 +589,8 @@ struct SemanticRenames {
 
     private var known: [UInt32: Text] = [:]
     private var saidAt = -TimeInterval.infinity
-    private var due: TimeInterval?
+    /// When the next one is said.
+    private(set) var due: TimeInterval?
     /// The suggestion that was said last, and when VoiceOver may be done with it.
     private var suggestion: (name: String, until: TimeInterval)?
 
@@ -1622,13 +1623,14 @@ class SemanticTreePresenter {
             }
             waitsForPause = false
         }
-        let interrupts = renameInterrupts()
+        var interrupts = renameInterrupts()
         var parts = renames.say(texts, now: time)
         // VoiceOver only says the last of two, so what waits goes into the same
         // one, unless it has yet to begin on another element.
         let joins = joinsSuggestion && !renames.isWaiting
         if joins || !parts.isEmpty, !quiet.holdsAlerts || time >= quiet.until {
             joinsSuggestion = false
+            interrupts = interrupts || isUrgent
             parts += takeNews()
         }
         let text = Self.joined(parts)
@@ -1713,6 +1715,11 @@ class SemanticTreePresenter {
         var due = time
         let isQuiet = quiet.until > time && (quiet.holdsAlerts || !isUrgent)
         if isQuiet { due = quiet.until }
+        // A button turns from Pause into Start as a status says that the time is up. The
+        // new name would cut that off, so it takes it along. This is only in case it doesn't.
+        if !isTyping, let renameDue = renames.due, renameDue - time <= SemanticRenames.gapAfterKey {
+            due = max(due, renameDue + 0.02)
+        }
         // Only when nothing else has to be said, as that comes with it otherwise.
         liveAt.removeAll { time - $0 >= 1 }
         if requests.isEmpty, opening.isEmpty, problem == nil, liveAt.count >= Self.liveLimit {
