@@ -1450,6 +1450,34 @@ struct SemanticTreeTests {
         #expect(program.performed.isEmpty)
     }
 
+    /// VoiceOver says neither the name nor the number of a splitter.
+    @Test func splittersAndScrollBarsWithANumberAreLikeSliders() throws {
+        func show(_ role: String, _ bounds: [Int], _ fields: [String: Any] = ["num": 40, "min": 20, "max": 80]) throws -> SemanticTreeElement {
+            try self.show([node(1, "group", ["children": [2]]), node(2, role, ["label": "Files", "bounds": bounds].merging(fields) { $1 })], focus: 2)
+            return try element(2)
+        }
+        let orientation = #selector(NSAccessibilityElement.accessibilityOrientation)
+        for (role, name) in [("separator", NSAccessibility.Role.splitter), ("scrollbar", .scrollBar)] {
+            var bar = try show(role, [30, 0, 1, 5])
+            #expect(bar.accessibilityRole() == .slider && bar.accessibilityRoleDescription() == name.description(with: nil))
+            #expect(bar.accessibilityLabel() == "Files" && bar.accessibilityValueDescription() == "40")
+            #expect(bar.accessibilityOrientation() == .vertical && bar.isAccessibilitySelectorAllowed(orientation))
+            // It goes along with what it sets.
+            _ = try show(role, [40, 0, 1, 5], ["num": 50, "min": 20, "max": 80])
+            #expect(posted(.moved, on: bar) && !posted(.resized, on: bar) && posted(.valueChanged, on: bar))
+            _ = try show(role, [40, 0, 1, 6], ["num": 50, "min": 20, "max": 80])
+            #expect(posted(.resized, on: bar))
+            _ = try show(role, [40, 0, 1, 6], ["num": 50, "min": 20, "max": 80])
+            #expect(!posted(.moved, on: bar))
+            bar = try show(role, [0, 5, 20, 1])
+            #expect(bar.accessibilityOrientation() == .horizontal)
+            // One that only divides.
+            bar = try show(role, [0, 5, 20, 1], [:])
+            #expect(bar.accessibilityRole() == name && bar.accessibilityValueDescription() == nil)
+        }
+        #expect(try !show("button", [0, 5, 20, 1], [:]).isAccessibilitySelectorAllowed(orientation))
+    }
+
     @Test func textOffsetsAreConverted() throws {
         try show([node(1, "textbox", ["multiline": true, "value": "a👻b\ncd", "sel": ["anchor": 5, "focus": 2], "actions": ["set_selection"]])])
         let field = try element(1)

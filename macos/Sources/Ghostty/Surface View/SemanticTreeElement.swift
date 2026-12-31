@@ -107,6 +107,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         // The platform only knows a window by this name, and calls this a group.
         if node.isDialog, let name = NSAccessibility.Role.window.description(with: .dialog) { return name }
         if isEditableComboBox { return NSAccessibility.Role.comboBox.description(with: nil) }
+        if node.isSettable { return (node.role == "scrollbar" ? NSAccessibility.Role.scrollBar : .splitter).description(with: nil) }
         let (role, subrole) = node.platformRole
         return role.description(with: subrole)
     }
@@ -202,6 +203,8 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     override func accessibilityMinValue() -> Any? { node.min.map(NSNumber.init(value:)) }
     override func accessibilityMaxValue() -> Any? { node.max.map(NSNumber.init(value:)) }
 
+    override func accessibilityOrientation() -> NSAccessibilityOrientation { node.orientation }
+
     /// How a number should be read out, such as "3 of 10 files". Without this,
     /// VoiceOver turns a number with a minimum and a maximum into a percentage:
     /// 7 out of 0 to 23 is "30.4 %". That's right for progress, but whoever sets
@@ -209,7 +212,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     override func accessibilityValueDescription() -> String? {
         guard let num = node.num else { return nil }
         if let value = node.value { return value }
-        guard node.role == "spinbutton" || node.role == "slider" else { return nil }
+        guard node.role == "spinbutton" || node.role == "slider" || node.isSettable else { return nil }
         // 7 rather than 7.0, and 0.3 rather than 0.30000000000000004.
         return num.formatted(.number.precision(.significantDigits(1...15)).grouping(.never).locale(Locale(identifier: "en_US_POSIX")))
     }
@@ -477,6 +480,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
              #selector(accessibilityPerformShowAlternateUI),
              #selector(accessibilityPerformShowDefaultUI):
             return false
+        case #selector(accessibilityOrientation): return node.orientation != .unknown
         case #selector(setAccessibilityValue(_:)): return accepts("set_value")
         case #selector(setAccessibilitySelectedTextRange(_:)): return accepts("set_selection")
         case #selector(setAccessibilityExpanded(_:)), #selector(setAccessibilityDisclosed(_:)):
