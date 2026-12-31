@@ -172,6 +172,16 @@ struct SemanticTreeTests {
                   node(7, "note", ["value": code])], focus: 2)
         let labels = try (2...7).map { try element($0).accessibilityLabel() }
         #expect(labels == [code, "Install, \(code)", code, "Editor", "Key", nil])
+        // Another node can name it, and that can change.
+        for name in ["Install", "Set up"] {
+            try show([node(1, "document", ["children": [2, 3, 4]]), node(2, "text", ["value": name]),
+                      node(3, "code", ["value": code, "labelled_by": [2]]),
+                      node(4, "code", ["value": code, "labelled_by": [2], "sel": ["anchor": 0, "focus": 0]])], focus: 3)
+            #expect(try element(3).accessibilityLabel() == "\(name), \(code)")
+            #expect(try element(4).accessibilityLabel() == name)
+        }
+        #expect(posted(.titleChanged, on: try element(3)))
+        try show([node(1, "document", ["children": [2]]), node(2, "code", ["value": code])], focus: 2)
         // Its text can still be read by character and line.
         #expect(try element(2).accessibilityValue() as? String == code)
         #expect(try element(2).accessibilityNumberOfCharacters() == code.utf16.count)

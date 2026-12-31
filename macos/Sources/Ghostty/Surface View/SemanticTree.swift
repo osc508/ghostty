@@ -248,16 +248,16 @@ extension Ghostty.SemanticTree.Node {
 
     var platformLabel: String? {
         if isMenuItem, let label, let description { return "\(label), \(description)" }
-        return codeWithName ?? (value == nil && readsValue ? nil : label)
+        return codeWithName(label) ?? (value == nil && readsValue ? nil : label)
     }
 
-    /// What a piece of code says, after its label if it has one. Code is a group
+    /// What a piece of code says, after its name if it has one. Code is a group
     /// here, and a screen reader reads the name of a group rather than its text.
     /// With a caret, it reads the line that the caret is on.
-    private var codeWithName: String? {
+    func codeWithName(_ name: String?) -> String? {
         guard role == "code", sel == nil, !readsValue, let text = platformText, !text.isEmpty else { return nil }
-        guard let label, !label.isEmpty, label != text else { return text }
-        return "\(label), \(text)"
+        guard let name, !name.isEmpty, name != text else { return text }
+        return "\(name), \(text)"
     }
 
     /// The value as text, for roles that have one.
@@ -931,7 +931,7 @@ class SemanticTreePresenter {
     func nameFromOthers(of node: Ghostty.SemanticTree.Node) -> String? {
         guard node.label == nil, !node.labelledBy.isEmpty else { return nil }
         let text = texts(node.labelledBy)
-        return text.isEmpty ? nil : text
+        return text.isEmpty ? nil : node.codeWithName(text) ?? text
     }
 
     /// The text of the nodes that describe one that has no description of its own.
