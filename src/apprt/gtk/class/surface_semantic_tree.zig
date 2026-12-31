@@ -1115,7 +1115,7 @@ fn hasText(node: *const osc508.Node) bool {
 /// Whether the label is part of the text, see `platformText`.
 fn labelIsText(node: *const osc508.Node) bool {
     return switch (platformRole(node)) {
-        .paragraph, .row_header => true,
+        .paragraph, .row_header, .heading, .note, .img => true,
         else => false,
     };
 }
@@ -1223,10 +1223,7 @@ fn readsValue(node: *const osc508.Node) bool {
 /// The name assistive technologies read: the label, or else that of the
 /// nodes it's labelled by.
 fn platformLabel(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
-    if (node.label) |label| return label;
-    if (try namesOf(alloc, node.labelled_by, by_id)) |names| return names;
-    if (readsValue(node) and !node.protected) return node.value;
-    return null;
+    return try withCode(alloc, node, try labelOf(alloc, node, by_id));
 }
 
 /// The same, with the program's own name (§11.1) around everything, so that it
@@ -1244,6 +1241,25 @@ fn fullLabel(
     return try std.mem.concat(alloc, u8, &.{ tree.name, ", ", own });
 }
 
+/// GTK has no role for code, so it's a group, and Orca reads the name of a
+/// group rather than its text. So the text of code goes in its name, after its
+/// label. With a caret, Orca reads the line that the caret is on.
+fn withCode(alloc: Allocator, node: *const osc508.Node, label: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (!eql(node.role, "code") or node.sel != null or node.protected) return label;
+    const text = node.value orelse return label;
+    if (text.len == 0) return label;
+    const name = label orelse return text;
+    if (name.len == 0 or eql(name, text)) return text;
+    return try std.mem.concat(alloc, u8, &.{ name, ", ", text });
+}
+
+fn labelOf(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
+    if (node.label) |label| return label;
+    if (try namesOf(alloc, node.labelled_by, by_id)) |names| return names;
+    if (readsValue(node) and !node.protected) return node.value;
+    return null;
+}
+
 /// The description, after the value if there's no other place for that. AT-SPI
 /// has none for one that's neither a number nor text that one can move through,
 /// such as the choice in a closed select.
@@ -1251,7 +1267,7 @@ fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const
     const own = node.description orelse try namesOf(alloc, node.described_by, by_id);
     const value = node.value orelse return own;
     if (value.len == 0 or node.num != null or node.protected or hasText(node) or labelIsText(node)) return own;
-    if (try platformLabel(alloc, node, by_id)) |label| if (eql(label, value)) return own;
+    if (try labelOf(alloc, node, by_id)) |label| if (eql(label, value)) return own;
     const text = own orelse "";
     if (text.len == 0) return value;
     return try std.mem.concat(alloc, u8, &.{ value, ", ", text });
@@ -1284,7 +1300,9 @@ fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Er
 
 /// The text of the node. GTK gives a paragraph no name. Orca leaves out a row
 /// header's name if it has just said what's around it, but it does read its
-/// text. So the label of either goes in its text.
+/// text. It never reads the name of a note. When it goes through a document by
+/// line, it says that a heading, a note or an image without text is blank. So
+/// the label of these goes in their text.
 fn platformText(alloc: Allocator, node: *const osc508.Node) Allocator.Error![]const u8 {
     const value = if (node.protected) "" else node.value orelse "";
     if (hasText(node)) return value;
@@ -2732,6 +2750,22 @@ test "the text of a row header has its label" {
     try testing.expectEqualStrings("", try platformText(alloc, &column));
 }
 
+test "the text of a heading, a note and an image has its label" {
+    const alloc = testing.allocator;
+    for ([_][]const u8{ "heading", "note", "image" }) |role| {
+        const node: osc508.Node = .{ .id = 1, .role = role, .label = "Install" };
+        try testing.expectEqualStrings("Install", try platformText(alloc, &node));
+        // It's still the name too.
+        const none: Nodes = .empty;
+        try testing.expectEqualStrings("Install", (try platformLabel(alloc, &node, &none)).?);
+    }
+    // The names of these aren't part of their text.
+    for ([_][]const u8{ "button", "code", "document" }) |role| {
+        const node: osc508.Node = .{ .id = 1, .role = role, .label = "Install" };
+        try testing.expectEqualStrings("", try platformText(alloc, &node));
+    }
+}
+
 test "a value that has no other place is in the description" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2743,7 +2777,7 @@ test "a value that has no other place is in the description" {
         .{ .{ .id = 1, .role = "option", .value = "M" }, null },
         .{ .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" }, null },
         .{ .{ .id = 1, .role = "document", .label = "Notes", .value = "Hello", .description = "Short" }, "Short" },
-        .{ .{ .id = 1, .role = "paragraph", .label = "1", .value = "Intro" }, null },
+        .{ .{ .id = 1, .role = "heading", .label = "1", .value = "Intro" }, null },
         .{ .{ .id = 1, .role = "slider", .label = "Volume", .num = 3, .value = "Low" }, null },
         .{ .{ .id = 1, .role = "button", .label = "Key", .value = "hunter2", .protected = true }, null },
     };
@@ -2782,6 +2816,30 @@ test "there's a limit to the text from other nodes" {
     const name = (try platformLabel(alloc, &nodes[0], &tree.by_id)).?;
     try testing.expect(name.len > 3000 and name.len <= osc508.max_related_text_bytes + 1);
     try testing.expect(!std.mem.endsWith(u8, name, "end"));
+}
+
+test "code is named after its text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const code = "make\nmake install";
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "code", .value = code },
+        .{ .id = 2, .role = "code", .label = "Install", .value = code },
+        .{ .id = 3, .role = "code", .label = code, .value = code },
+        .{ .id = 4, .role = "code", .labelled_by = &.{2}, .value = "make" },
+        .{ .id = 5, .role = "code", .label = "Editor", .value = code, .sel = .{ .anchor = 0, .focus = 0 } },
+        .{ .id = 6, .role = "code", .label = "Key", .value = "hunter2", .protected = true },
+        .{ .id = 7, .role = "code", .label = "Empty", .value = "" },
+        .{ .id = 8, .role = "note", .value = code },
+    };
+    const names = [_]?[]const u8{ code, "Install, " ++ code, code, "Install, make", "Editor", "Key", "Empty", null };
+    const tree: TestTree = try .init(alloc, &nodes);
+    for (&nodes, names) |*node, name| {
+        const label = try platformLabel(alloc, node, &tree.by_id);
+        try testing.expectEqual(name == null, label == null);
+        if (name) |n| try testing.expectEqualStrings(n, label.?);
+    }
 }
 
 test "names and descriptions come from other nodes when there's no text" {
