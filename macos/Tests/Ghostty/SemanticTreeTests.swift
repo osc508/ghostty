@@ -1272,6 +1272,17 @@ struct SemanticTreeTests {
         #expect(json?["data"] as? [String: Int] == ["anchor": 2, "focus": 4])
     }
 
+    @Test func onlyWhatHasASetterIsSettable() throws {
+        func settable(_ fields: [String: Any]) throws -> [Bool] {
+            try show([node(1, "treeitem", ["label": "src"].merging(fields) { $1 })])
+            return try ["AXFocused", "AXTitle", "AXNoSuchThing", "AXExpanded", "AXDisclosing"].map {
+                try element(1).accessibilityIsAttributeSettable(.init(rawValue: $0))
+            }
+        }
+        #expect(try settable([:]) == [true, false, false, false, false])
+        #expect(try settable(["expanded": false, "actions": ["expand"]]) == [true, false, false, true, true])
+    }
+
     @Test func fieldsToTypeInAreSettable() throws {
         func settable(_ role: String, _ fields: [String: Any]) throws -> [Bool] {
             try show([node(1, role, ["value": "text", "sel": ["anchor": 0, "focus": 0]].merging(fields) { $1 })])
