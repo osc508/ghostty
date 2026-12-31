@@ -50,6 +50,9 @@ text_held_until: u64 = 0,
 const hold_asked_ms = 500;
 const hold_started_ms = 1000;
 
+/// How often to look after a session.
+const poll_ms = 1000;
+
 pub fn init(gpa: Allocator, flags: sessionpkg.Flags) Endpoint {
     return .{ .session = .init(gpa, flags), .inband = .init(gpa) };
 }
@@ -136,14 +139,20 @@ pub fn screenChanged(self: *Endpoint, alt_screen: bool) void {
     if (self.session.enabled and self.context.alt_screen and !alt_screen) self.end();
 }
 
-/// Call this as soon as a session is enabled, and then about once a second
-/// while it is. `foreground` is the foreground process group, if known.
+/// Call this as soon as a session is enabled, and then after `pollDelay`
+/// for as long as it is. `foreground` is the foreground process group, if known.
 pub fn poll(self: *Endpoint, foreground: ?u64, now: u64) Allocator.Error!void {
     if (!self.session.enabled) return;
     if (self.context.foreground) |then| {
         if (foreground != then) return self.end();
     } else self.context.foreground = foreground;
     try self.session.poll(now);
+}
+
+/// How long to wait before the next `poll`, in milliseconds.
+pub fn pollDelay(self: *const Endpoint, now: u64) u64 {
+    const until = self.session.heldUntil() orelse return poll_ms;
+    return std.math.clamp(until -| now, 1, poll_ms);
 }
 
 /// The bytes to send to the program, or null if there are none. The caller
@@ -276,4 +285,19 @@ test "a new foreground process ends the session" {
     try unknown.poll(null, 0);
     try unknown.poll(6, 1000);
     try testing.expect(unknown.getMode(.session));
+}
+
+test "the next poll is when a held announcement is due" {
+    var e = try testStarted(.{});
+    defer e.deinit();
+    try testing.expectEqual(1000, e.pollDelay(5000));
+    for (0..5) |_| try e.session.receive(.{ .announce = "{\"text\":\"a\"}" }, 5000);
+    try testing.expectEqual(700, e.pollDelay(5300));
+    try testing.expectEqual(1, e.pollDelay(6100));
+    e.session.clearAnnouncements();
+    try testing.expect(!e.takeChanged());
+    // The app learns of it as it does of any other change.
+    try e.poll(null, 6000);
+    try testing.expect(e.takeChanged());
+    try testing.expectEqual(1000, e.pollDelay(6000));
 }

@@ -37,8 +37,9 @@ const Coalesce = struct {
 /// if the running program hasn't already.
 const sync_reset_ms = 1000;
 
-/// How often to look after an OSC 508 session.
-const semantic_tree_ms = 1000;
+/// How long to wait before looking after an OSC 508 session again if that
+/// failed.
+const semantic_tree_retry_ms = 1000;
 
 /// The number of milliseconds between each movement during selection scrolling.
 const selection_scroll_ms = 15;
@@ -444,15 +445,15 @@ fn syncResetCallback(
 }
 
 fn semanticTreePoll(self: *Thread, cb: *CallbackData) void {
-    const enabled = cb.io.semanticTreePoll(&cb.data) catch |err| enabled: {
+    const delay = cb.io.semanticTreePoll(&cb.data) catch |err| delay: {
         log.warn("error polling the semantic tree session err={}", .{err});
-        break :enabled true;
-    };
-    if (!enabled or self.semantic_tree_c.state() == .active) return;
+        break :delay semantic_tree_retry_ms;
+    } orelse return;
+    if (self.semantic_tree_c.state() == .active) return;
     self.semantic_tree.run(
         &self.loop,
         &self.semantic_tree_c,
-        semantic_tree_ms,
+        delay,
         CallbackData,
         cb,
         semanticTreeCallback,

@@ -614,15 +614,17 @@ pub fn resetSynchronizedOutput(self: *Termio, td: *ThreadData) !void {
 }
 
 /// Look after an OSC 508 session. The termio thread calls this when one
-/// starts and then every second. Returns false once the session has ended.
-pub fn semanticTreePoll(self: *Termio, td: *ThreadData) !bool {
+/// starts. Returns how long to wait before the next call, in milliseconds, or
+/// null once the session has ended.
+pub fn semanticTreePoll(self: *Termio, td: *ThreadData) !?u64 {
     const foreground = self.getProcessInfo(.foreground_pid);
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     const endpoint = &self.terminal_stream.handler.semantic_tree;
     try endpoint.poll(foreground, StreamHandler.semanticTreeNow());
     try self.semanticTreeUpdateLocked(td);
-    return endpoint.session.enabled;
+    if (!endpoint.session.enabled) return null;
+    return endpoint.pollDelay(StreamHandler.semanticTreeNow());
 }
 
 /// Apply any updates whose frame is done, and pass on what changed. This

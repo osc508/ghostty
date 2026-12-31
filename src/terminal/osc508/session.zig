@@ -31,8 +31,27 @@ const max_demand_retry_ms = 60 * std.time.ms_per_s;
 const bad_tree_retry_ms = 10 * std.time.ms_per_s;
 const bad_tree_tries = 3;
 
-/// The most announcements to pass on per second.
-const announcements_per_second = 4;
+/// Limits how often a program's announcements are passed on (§12.7).
+const Limiter = struct {
+    /// When the current second began, and how many were passed on in it.
+    start: u64 = 0,
+    count: usize = 0,
+
+    const per_second = 4;
+
+    /// Whether another one can be passed on now. If so, it counts.
+    fn take(self: *Limiter, now: u64) bool {
+        if (now >= self.next()) self.* = .{ .start = now };
+        if (self.count >= per_second) return false;
+        self.count += 1;
+        return true;
+    }
+
+    /// When the current second is over.
+    fn next(self: *const Limiter) u64 {
+        return self.start +| std.time.ms_per_s;
+    }
+};
 
 /// What the terminal supports, sent as part of the capabilities (§5.1).
 pub const Flags = packed struct(u3) {
@@ -289,10 +308,11 @@ pub const Session = struct {
     bad_trees: usize = 0,
     replies: std.ArrayList(Reply) = .empty,
     announcements: std.ArrayList(Announcement) = .empty,
-    /// When the current second of announcements began, and how many have
-    /// been passed on in it.
-    announce_start: u64 = 0,
-    announce_count: usize = 0,
+    announce_limit: Limiter = .{},
+    /// The latest polite and the latest assertive announcement over the limit.
+    /// They're passed on when the second is over, so that what a burst ends
+    /// with is heard.
+    held: [2]?Announcement = .{ null, null },
 
     /// Waiting for a full update. Incremental ones are ignored meanwhile,
     /// so those already on their way don't each ask for another.
@@ -337,6 +357,10 @@ pub const Session = struct {
         self.bad_trees = 0;
         self.clearReplies();
         self.clearAnnouncements();
+        for (&self.held) |*held| if (held.*) |a| {
+            self.gpa.free(a.text);
+            held.* = null;
+        };
     }
 
     /// Ignored outside a session.
@@ -363,9 +387,11 @@ pub const Session = struct {
         try self.replies.append(self.gpa, .{ .demand = resync });
     }
 
-    /// Ask again for a full update that's overdue. Call this every second
-    /// or so while a session is enabled.
+    /// Ask again for a full update that's overdue, and pass on announcements
+    /// that were held back. Call this every second or so while a session is
+    /// enabled, and at `heldUntil`.
     pub fn poll(self: *Session, now: u64) Allocator.Error!void {
+        try self.releaseHeld(now);
         const waiting = self.waiting orelse return;
         if (now < waiting.retry_at orelse return) return;
         try self.demand(@min(waiting.delay * 2, max_demand_retry_ms), now, waiting.resync);
@@ -463,25 +489,40 @@ pub const Session = struct {
         const priority: std.json.Value = payload.object.get("priority") orelse .null;
         const assertive = priority == .string and std.mem.eql(u8, priority.string, "assertive");
 
-        if (now - self.announce_start >= std.time.ms_per_s) {
-            self.announce_start = now;
-            self.announce_count = 0;
-        }
+        // What was held back came first.
+        try self.releaseHeld(now);
         try self.announcements.ensureUnusedCapacity(self.gpa, 1);
         const announcement: Announcement = .{
             .text = try self.gpa.dupe(u8, text),
             .assertive = assertive,
         };
-        if (self.announce_count < announcements_per_second) {
-            self.announce_count += 1;
-        } else if (self.announcements.pop()) |last| {
-            // Too many, so the latest replaces the last one waiting.
-            self.gpa.free(last.text);
+        if (self.announce_limit.take(now)) {
+            self.announcements.appendAssumeCapacity(announcement);
         } else {
-            self.gpa.free(announcement.text);
-            return;
+            const held = &self.held[@intFromBool(assertive)];
+            if (held.*) |old| self.gpa.free(old.text);
+            held.* = announcement;
         }
-        self.announcements.appendAssumeCapacity(announcement);
+    }
+
+    /// When to call `poll` for an announcement that's held back, or null if
+    /// there's none.
+    pub fn heldUntil(self: *const Session) ?u64 {
+        for (self.held) |held| if (held != null) return self.announce_limit.next();
+        return null;
+    }
+
+    /// Pass on the announcements that were held back, once the second is over.
+    /// The assertive one goes first.
+    fn releaseHeld(self: *Session, now: u64) Allocator.Error!void {
+        if (now < self.heldUntil() orelse return) return;
+        try self.announcements.ensureUnusedCapacity(self.gpa, self.held.len);
+        for ([_]usize{ 1, 0 }) |i| {
+            const announcement = self.held[i] orelse continue;
+            _ = self.announce_limit.take(now);
+            self.announcements.appendAssumeCapacity(announcement);
+            self.held[i] = null;
+        }
     }
 
     /// Whether the tree has the node, the node lists the action, and the
@@ -762,17 +803,60 @@ test "long text actions survive base64" {
     }
 }
 
-test "announcements are limited and the last one wins" {
+fn testAnnounce(s: *Session, text: []const u8, priority: []const u8, now: u64) !void {
+    var buf: [128]u8 = undefined;
+    const json = try std.fmt.bufPrint(&buf, "{{\"text\":\"{s}\",\"priority\":\"{s}\"}}", .{ text, priority });
+    try s.receive(.{ .announce = json }, now);
+}
+
+/// Takes the announcements, as a presenter does.
+fn expectAnnounced(s: *Session, expected: []const []const u8) !void {
+    defer s.clearAnnouncements();
+    try testing.expectEqual(expected.len, s.announcements.items.len);
+    for (s.announcements.items, expected) |a, text| try testing.expectEqualStrings(text, a.text);
+}
+
+test "the last announcement of a burst comes when the second is over" {
     var s = try testStarted();
     defer s.deinit();
-    for ("012345678") |c| {
-        var buf: [64]u8 = undefined;
-        const json = try std.fmt.bufPrint(&buf, "{{\"text\":\"{c}\",\"priority\":\"assertive\"}}", .{c});
-        try s.receive(.{ .announce = json }, 5000);
+    for ([_][]const u8{ "0", "1", "2", "3" }) |text| {
+        try testAnnounce(&s, text, "polite", 5000);
+        try testing.expect(s.heldUntil() == null);
+        try expectAnnounced(&s, &.{text});
     }
-    try testing.expectEqual(4, s.announcements.items.len);
-    for (s.announcements.items, "0128") |a, c| {
-        try testing.expectEqualStrings(&.{c}, a.text);
-        try testing.expect(a.assertive);
-    }
+    for ([_][]const u8{ "4", "5", "6" }) |text| try testAnnounce(&s, text, "polite", 5400);
+    try testing.expectEqual(6000, s.heldUntil().?);
+    try s.poll(5999);
+    try expectAnnounced(&s, &.{});
+    try s.poll(6000);
+    try expectAnnounced(&s, &.{"6"});
+    try testing.expect(s.heldUntil() == null);
+    try s.poll(7000);
+    try expectAnnounced(&s, &.{});
+}
+
+test "a held announcement comes before a new one, and counts" {
+    var s = try testStarted();
+    defer s.deinit();
+    for ([_][]const u8{ "0", "1", "2", "3", "4" }) |text| try testAnnounce(&s, text, "polite", 5000);
+    s.clearAnnouncements();
+    for ([_][]const u8{ "5", "6", "7", "8" }) |text| try testAnnounce(&s, text, "polite", 6500);
+    try expectAnnounced(&s, &.{ "4", "5", "6", "7" });
+    try testing.expectEqual(7500, s.heldUntil().?);
+    s.end();
+    try testing.expect(s.heldUntil() == null);
+}
+
+test "a polite announcement doesn't replace an assertive one that's held" {
+    var s = try testStarted();
+    defer s.deinit();
+    for ([_][]const u8{ "0", "1", "2", "3" }) |text| try testAnnounce(&s, text, "polite", 5000);
+    s.clearAnnouncements();
+    try testAnnounce(&s, "12 results", "polite", 5100);
+    try testAnnounce(&s, "The disk is full", "assertive", 5200);
+    try testAnnounce(&s, "13 results", "polite", 5300);
+    try s.poll(6000);
+    try testing.expect(s.announcements.items[0].assertive);
+    try testing.expect(!s.announcements.items[1].assertive);
+    try expectAnnounced(&s, &.{ "The disk is full", "13 results" });
 }
