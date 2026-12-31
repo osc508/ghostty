@@ -165,7 +165,7 @@ extension Ghostty.SemanticTree.Node {
     /// Whether users think of it as a part of the interface that they can be in,
     /// so that its name helps when they get there.
     var isPlace: Bool {
-        ["region", "group", "listbox", "list", "tree", "table", "grid", "menu", "toolbar", "radiogroup"].contains(role)
+        ["region", "group", "listbox", "list", "tree", "table", "grid", "menu", "toolbar", "radiogroup", "figure", "tabpanel"].contains(role)
     }
 
     /// Whether it's one of a list, which the focus goes through with the arrow keys.

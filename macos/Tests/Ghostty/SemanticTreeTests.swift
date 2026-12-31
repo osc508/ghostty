@@ -1583,6 +1583,20 @@ struct SemanticTreeTests {
         #expect(program.performed.isEmpty)
     }
 
+    /// VoiceOver doesn't say the name of what's around the element that gets the focus.
+    @Test(arguments: ["group", "figure", "tabpanel"]) func namedPlacesAreSaidOnTheWayIn(_ role: String) throws {
+        let wait = keepTime()
+        func said(_ focus: Int) throws -> [String] {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, "button", ["label": "Start"]),
+                      node(3, role, ["label": "Visitors", "children": [4]]), node(4, "list", ["children": [5, 6]]),
+                      node(5, "listitem", ["label": "Monday"]), node(6, "listitem", ["label": "Tuesday"])], focus: focus)
+            return wait(2)
+        }
+        #expect(try said(2) == [])
+        #expect(try said(5) == ["Visitors"])
+        #expect(try said(6) == [])
+    }
+
     @Test func placeholdersAreForEmptyFields() throws {
         func placeholder(_ fields: [String: Any]) throws -> String? {
             try show([node(1, "textbox", ["placeholder": "Optional"].merging(fields) { $1 })])
