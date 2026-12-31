@@ -56,6 +56,9 @@ pub const Checked = enum {
 
 pub const Live = enum { off, polite, assertive };
 
+/// What an element opens, such as a button that opens a menu.
+pub const HasPopup = enum { menu, listbox, tree, grid, dialog };
+
 pub const CustomAction = struct {
     id: u16,
     label: []const u8,
@@ -159,6 +162,7 @@ pub const Node = struct {
     selected: ?bool = null,
     checked: ?Checked = null,
     expanded: ?bool = null,
+    has_popup: ?HasPopup = null,
     pressed: ?bool = null,
     busy: bool = false,
     disabled: bool = false,
@@ -232,6 +236,7 @@ pub const Node = struct {
                     v == .bool and v.bool,
                 ?Checked => Checked.parse(v),
                 ?Live => if (string(v)) |s| std.meta.stringToEnum(Live, s) else null,
+                ?HasPopup => if (string(v)) |s| std.meta.stringToEnum(HasPopup, s) else null,
                 ?f64 => number(v),
                 ?u32 => ranged(u32, v, if (comptime std.mem.eql(u8, name, "pos") or
                     std.mem.eql(u8, name, "level") or
@@ -242,6 +247,10 @@ pub const Node = struct {
             };
         }
         if (object.get("secret")) |v| node.protected = node.protected or hides(v);
+        // Only something that stands for several others can be partly checked.
+        if (node.checked == .mixed) for ([_][]const u8{ "radio", "menuitemradio", "switch" }) |role| {
+            if (std.mem.eql(u8, node.role, role)) node.checked = .false;
+        };
         return node;
     }
 
@@ -911,6 +920,38 @@ test "a tree written as JSON parses back" {
     try testing.expectEqual(.mixed, two.get(1).?.checked.?);
     try testing.expectEqual([4]i32{ 0, 1, 2, 3 }, two.get(1).?.bounds.?);
     try testing.expect(two.get(1).?.acceptsCustom(3));
+}
+
+test "what an element opens" {
+    var tree = try testApply(null,
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5]},
+        \\{"id":2,"role":"button","expanded":false,"has_popup":"menu"},
+        \\{"id":3,"role":"button","has_popup":"dialog"},
+        \\{"id":4,"role":"button","has_popup":"tooltip"},
+        \\{"id":5,"role":"button","has_popup":true}]}
+    );
+    defer tree.deinit();
+    try testing.expectEqual(.menu, tree.get(2).?.has_popup.?);
+    try testing.expectEqual(.dialog, tree.get(3).?.has_popup.?);
+    // Anything else is ignored.
+    try testing.expectEqual(null, tree.get(4).?.has_popup);
+    try testing.expectEqual(null, tree.get(5).?.has_popup);
+}
+
+test "only a check box can be partly checked" {
+    var tree = try testApply(null,
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"group","children":[2,3,4,5,6]},
+        \\{"id":2,"role":"checkbox","checked":"mixed"},
+        \\{"id":3,"role":"menuitemcheckbox","checked":"mixed"},
+        \\{"id":4,"role":"radio","checked":"mixed"},
+        \\{"id":5,"role":"menuitemradio","checked":"mixed"},
+        \\{"id":6,"role":"switch","checked":"mixed"}]}
+    );
+    defer tree.deinit();
+    for ([_]u32{ 2, 3 }) |id| try testing.expectEqual(.mixed, tree.get(id).?.checked.?);
+    for ([_]u32{ 4, 5, 6 }) |id| try testing.expectEqual(.false, tree.get(id).?.checked.?);
 }
 
 test "allocation failure leaks nothing" {

@@ -44,8 +44,9 @@ focused: ?*SemanticNode = null,
 /// has the focus.
 focus_id: ?u32 = null,
 
-/// Whether that node was checked.
+/// Whether that node was checked, and whether it was open.
 focus_checked: @FieldType(osc508.Node, "checked") = null,
+focus_expanded: ?bool = null,
 
 /// The headers to say with the table cell that has the focus.
 headers: Headers = .{},
@@ -451,20 +452,26 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     // GTK that they were added.
     for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
 
-    // Ticking an item often changes a count too. Orca says the count first,
-    // unless it comes a little later.
-    const checked = if (self.focus_id) |id| if (by_id.get(id)) |node| node.checked else null else null;
-    if (old_focus != null and old_focus == self.focus_id and checked != self.focus_checked) {
+    // Ticking an item often changes a count too, and opening something a
+    // status. Orca says those first, unless they come a little later.
+    const focus_node = if (self.focus_id) |id| by_id.get(id) else null;
+    const checked = if (focus_node) |node| node.checked else null;
+    const expanded = if (focus_node) |node| node.expanded else null;
+    if (old_focus != null and old_focus == self.focus_id and
+        (checked != self.focus_checked or expanded != self.focus_expanded))
+    {
         self.quiet_until = now + 150 * std.time.us_per_ms;
     }
     self.focus_checked = checked;
+    self.focus_expanded = expanded;
     self.updateFocus(surface);
     if (leaving) |obj| if (leaving_text.len > 0) {
         const node = by_id.get(obj.private().id).?;
         setString(obj.as(gtk.Accessible), .description, try platformDescription(tmp, node, &by_id));
     };
     try self.announceActive(tmp, surface, s, &by_id, &shown);
-    try self.announceLive(alloc, tmp, surface, first, s, &by_id, &shown);
+    const moved = old_focus != null and old_focus != self.focus_id;
+    try self.announceLive(alloc, tmp, surface, first, moved, s, &by_id, &shown);
     try self.announceRequests(core, tmp, surface);
 }
 
@@ -510,12 +517,15 @@ fn updateFocus(self: *Presenter, surface: *Surface) void {
 //---------------------------------------------------------------
 // Announcements
 
+/// Says what's new in live regions. `moved` is whether the focus moved in the
+/// same update.
 fn announceLive(
     self: *Presenter,
     alloc: Allocator,
     tmp: Allocator,
     surface: *Surface,
     first: bool,
+    moved: bool,
     s: *const Snapshot,
     by_id: *const Nodes,
     shown: *const Ids,
@@ -530,10 +540,10 @@ fn announceLive(
         const live = liveness(node);
         if (live == .off or !shown.contains(node.id)) continue;
         var buf: std.ArrayList(u8) = .empty;
-        try textOf(tmp, &buf, node, by_id, shown);
+        try liveTextOf(tmp, &buf, node, by_id, shown);
         const text = buf.items;
         const old = self.live.get(node.id);
-        const news = isNews(old, text, first, live);
+        const news = isNews(old, text, first);
         const held = news and live != .assertive and glib.getMonotonicTime() < self.quiet_until;
         if (held) self.refreshAt(surface, self.quiet_until);
         // What's held back is still news the next time.
@@ -541,7 +551,9 @@ fn announceLive(
             try next.ensureUnusedCapacity(alloc, 1);
             next.putAssumeCapacity(node.id, try alloc.dupe(u8, said));
         }
-        if (news and !held) self.announce(alloc, surface, text, live == .assertive);
+        // Orca takes an urgent announcement ahead of the focus, which has to
+        // come first (§7.4), and one that isn't in the order it's sent.
+        if (news and !held) self.announce(alloc, surface, text, live == .assertive and !moved);
     }
     self.clearLive(alloc);
     self.live.deinit(alloc);
@@ -589,19 +601,42 @@ fn activeItem(
 
 /// Whether a live region that said `old`, or wasn't there, should be read
 /// now that it says `text`. What was already there when the program
-/// appeared isn't news, unless it's an alert.
-fn isNews(old: ?[]const u8, text: []const u8, first: bool, live: Live) bool {
+/// appeared isn't news.
+fn isNews(old: ?[]const u8, text: []const u8, first: bool) bool {
     if (text.len == 0) return false;
     if (old) |o| return !std.mem.eql(u8, o, text);
-    return !first or live == .assertive;
+    return !first;
 }
 
+/// What a node and everything shown below it says.
 fn textOf(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     node: *const osc508.Node,
     by_id: *const Nodes,
     shown: *const Ids,
+) Allocator.Error!void {
+    try appendText(alloc, out, node, by_id, shown, false);
+}
+
+/// The same without the live regions inside it, which speak for themselves.
+fn liveTextOf(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    node: *const osc508.Node,
+    by_id: *const Nodes,
+    shown: *const Ids,
+) Allocator.Error!void {
+    try appendText(alloc, out, node, by_id, shown, true);
+}
+
+fn appendText(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    node: *const osc508.Node,
+    by_id: *const Nodes,
+    shown: *const Ids,
+    skip_live: bool,
 ) Allocator.Error!void {
     const parts = [_]?[]const u8{ node.label, if (node.protected) null else node.value };
     for (parts) |part| if (part) |text| if (text.len > 0) {
@@ -611,7 +646,8 @@ fn textOf(
     for (node.children) |id| {
         if (!shown.contains(id)) continue;
         const child = by_id.get(id) orelse continue;
-        try textOf(alloc, out, child, by_id, shown);
+        if (skip_live and liveness(child) != .off) continue;
+        try appendText(alloc, out, child, by_id, shown, skip_live);
     }
 }
 
@@ -1081,6 +1117,7 @@ pub const SemanticNode = extern struct {
         setString(acc, .label, label);
         setString(acc, .description, description);
         setString(acc, .placeholder, node.placeholder);
+        setBool(acc, .has_popup, node.has_popup != null);
         setBool(acc, .multi_line, node.multiline);
         setBool(acc, .multi_selectable, node.multiselectable);
         setBool(acc, .read_only, node.readonly);
@@ -2243,12 +2280,32 @@ test "the focus is the current item, except from a text field" {
 }
 
 test "live regions are news once they change" {
-    try testing.expect(!isNews(null, "3 items", true, .polite));
-    try testing.expect(isNews(null, "Failed", true, .assertive));
-    try testing.expect(isNews(null, "Saved", false, .polite));
-    try testing.expect(isNews("3 items", "2 items", false, .polite));
-    try testing.expect(!isNews("3 items", "3 items", false, .assertive));
-    try testing.expect(!isNews("3 items", "", false, .assertive));
+    try testing.expect(!isNews(null, "3 items", true));
+    try testing.expect(isNews(null, "Saved", false));
+    try testing.expect(isNews("3 items", "2 items", false));
+    try testing.expect(!isNews("3 items", "3 items", false));
+    try testing.expect(!isNews("3 items", "", false));
+}
+
+test "a live region leaves out those inside it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "log", .live = .polite, .children = &.{ 2, 3, 4 } },
+        .{ .id = 2, .role = "text", .label = "Started" },
+        .{ .id = 3, .role = "text", .label = "Upload 40%", .live = .polite },
+        .{ .id = 4, .role = "group", .children = &.{ 5, 6 } },
+        .{ .id = 5, .role = "alert", .label = "Slow" },
+        .{ .id = 6, .role = "text", .label = "Waiting" },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    var live: std.ArrayList(u8) = .empty;
+    try liveTextOf(alloc, &live, &nodes[0], &tree.by_id, &tree.shown);
+    try testing.expectEqualStrings("Started, Waiting", live.items);
+    var all: std.ArrayList(u8) = .empty;
+    try textOf(alloc, &all, &nodes[0], &tree.by_id, &tree.shown);
+    try testing.expectEqualStrings("Started, Upload 40%, Slow, Waiting", all.items);
 }
 
 test "roles, and the text of protected nodes" {

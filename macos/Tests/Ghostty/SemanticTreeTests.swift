@@ -61,7 +61,7 @@ struct SemanticTreeTests {
 
     /// Every field is sent, as `Tree.jsonStringify` does.
     func node(_ id: Int, _ role: String, _ fields: [String: Any] = [:]) -> [String: Any] {
-        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed",
+        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed", "has_popup",
                       "num", "min", "max", "step", "pos", "size", "level", "rows", "cols", "row", "col", "live",
                       "active", "sel", "bounds", "lang"]
         let off = ["busy", "disabled", "hidden", "required", "invalid", "protected", "multiline",
@@ -211,6 +211,50 @@ struct SemanticTreeTests {
         #expect(program.announced == [])
     }
 
+    @Test func whatAProgramStartsWithIsNotAnnounced() throws {
+        let nodes = { (alert: String) in
+            [self.node(1, "group", ["children": [2, 3]]), self.node(2, "status", ["label": "Ready"]), self.node(3, "alert", ["label": alert])]
+        }
+        try show(nodes("Offline"))
+        #expect(program.announced == [])
+        try show(nodes("Offline"))
+        #expect(program.announced == [])
+        try show(nodes("Online"))
+        #expect(program.announced == ["Online"])
+    }
+
+    /// For the innermost one.
+    @Test func aChangeInsideSeveralLiveRegionsIsAnnouncedOnce() throws {
+        let nodes = { (line: String, upload: String) in
+            [self.node(1, "group", ["children": [2]]), self.node(2, "log", ["live": "polite", "children": [3, 4]]),
+             self.node(3, "text", ["label": line]), self.node(4, "text", ["live": "assertive", "label": upload])]
+        }
+        try show(nodes("Started", "40%"))
+        try show(nodes("Started", "50%"))
+        #expect(program.announced == ["50%"])
+        try show(nodes("Nearly done", "50%"))
+        #expect(program.announced == ["Nearly done"])
+        try show(nodes("Done", "100%"))
+        #expect(program.announced == ["Done", "100%"])
+    }
+
+    /// As browsers say it.
+    @Test func buttonsSayWhatTheyOpen() throws {
+        let hasPopup = NSAccessibility.Attribute(rawValue: "AXHasPopup"), popupValue = NSAccessibility.Attribute(rawValue: "AXPopupValue")
+        try show([node(1, "group", ["children": [2, 3, 4, 5]]), node(2, "button", ["label": "Sort", "expanded": false, "has_popup": "menu"]),
+                  node(3, "button", ["label": "Save"]), node(4, "button", ["label": "Bold", "pressed": true, "has_popup": "dialog"]),
+                  node(5, "menuitem", ["label": "Recent", "has_popup": "menu"])])
+        for (id, role, popup) in [(2, .popUpButton, "menu"), (3, .button, nil), (4, .checkBox, "dialog"), (5, .menuItem, "menu")]
+            as [(UInt32, NSAccessibility.Role, String?)] {
+            let element = try element(id)
+            #expect(element.accessibilityRole() == role)
+            #expect(element.accessibilityAttributeNames().contains(hasPopup) == (popup != nil))
+            #expect(element.accessibilityAttributeNames().contains(popupValue) == (popup != nil))
+            #expect(element.accessibilityAttributeValue(hasPopup) as? Bool == (popup == nil ? nil : true))
+            #expect(element.accessibilityAttributeValue(popupValue) as? String == popup)
+        }
+    }
+
     @Test func countsWaitForATickedItem() throws {
         var waiting: [() -> Void] = []
         presenter.later = { waiting.append($1) }
@@ -291,10 +335,14 @@ struct SemanticTreeTests {
         try show(6, "Saving")
         #expect(program.announced == ["Saving"])
         #expect(wait() == [])
-        // An alert doesn't wait, and nothing is held for a surface that isn't in use.
+        // So does an alert, and nothing is held for a surface that isn't in use.
         try show(4, "Fine", role: "alert")
+        _ = wait()
         try show(6, "Failed", role: "alert")
-        #expect(program.announced == ["Failed"] && wait() == [])
+        #expect(program.announced == [])
+        #expect(wait() == ["Failed"])
+        try show(6, "Failed again", role: "alert")
+        #expect(program.announced == ["Failed again"] && wait() == [])
         try show(6, "Ready")
         _ = wait()
         program.isFocused = false
