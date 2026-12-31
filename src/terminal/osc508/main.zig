@@ -13,6 +13,7 @@ pub const Accepts = session.Accepts;
 pub const Action = session.Action;
 pub const Endpoint = @import("Endpoint.zig");
 pub const Announcement = session.Announcement;
+pub const CustomAction = tree.CustomAction;
 pub const Flags = session.Flags;
 pub const Inband = inband.Inband;
 pub const Message = session.Message;

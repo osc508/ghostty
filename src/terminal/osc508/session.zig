@@ -493,12 +493,28 @@ pub const Session = struct {
         return if (action.name()) |name| node.accepts(name) else node.acceptsCustom(action.custom);
     }
 
+    /// The text without the control characters that a value can't have
+    /// (§9.3). It comes from outside the program.
+    fn withoutControls(alloc: Allocator, text: []const u8, lines: bool) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = try .initCapacity(alloc, text.len);
+        errdefer out.deinit(alloc);
+        var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+        while (it.nextCodepointSlice()) |char| switch (std.unicode.utf8Decode(char) catch continue) {
+            '\n', '\t' => if (lines) out.appendSliceAssumeCapacity(char),
+            0x00...0x08, 0x0B...0x1F, 0x7F...0x9F => {},
+            else => out.appendSliceAssumeCapacity(char),
+        };
+        return try out.toOwnedSlice(alloc);
+    }
+
     /// Pass on an action if `canAct` allows it. Returns whether it did.
     pub fn act(self: *Session, id: u32, action: Action) Allocator.Error!bool {
         if (!self.canAct(id, action)) return false;
+        if (action == .set_number and !std.math.isFinite(action.set_number)) return false;
+        if (action == .set_value and !std.unicode.utf8ValidateSlice(action.set_value)) return false;
         try self.replies.ensureUnusedCapacity(self.gpa, 1);
         const owned: Action = switch (action) {
-            .set_value => |value| .{ .set_value = try self.gpa.dupe(u8, value) },
+            .set_value => |value| .{ .set_value = try withoutControls(self.gpa, value, self.tree.?.get(id).?.hasLines()) },
             else => action,
         };
         self.replies.appendAssumeCapacity(.{ .action = .{ .node = id, .action = owned } });
@@ -708,6 +724,21 @@ test "text actions are encoded as OSC" {
         "\x1b]508;t=action:node=2:do=set_value;eyJ2YWx1ZSI6ImNhcmdvIHQifQ==\x1b\\",
         w.buffered(),
     );
+}
+
+test "a value is sent without control characters" {
+    const alloc = testing.allocator;
+    const text = "caf\u{e9}\n\t\x1b[A\x7f\u{85}";
+    for ([_]bool{ false, true }, [_][]const u8{ "caf\u{e9}[A", "caf\u{e9}\n\t[A" }) |lines, want| {
+        const got = try Session.withoutControls(alloc, text, lines);
+        defer alloc.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
+    var s = try testStarted();
+    defer s.deinit();
+    s.setAccepts(.{ .numeric = true, .text = true });
+    try testing.expect(!try s.act(2, .{ .set_number = std.math.nan(f64) }));
+    try testing.expect(!try s.act(2, .{ .set_value = "\xff" }));
 }
 
 test "long text actions survive base64" {

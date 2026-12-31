@@ -329,8 +329,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .xt_checksum_report = opts.config.xt_checksum_report,
         .semantic_tree = .init(alloc, .{
             .numeric_actions = true,
-            // GTK has no action with text to pass on.
-            .text_actions = apprt.runtime != apprt.gtk,
+            .text_actions = true,
             .bounds = true,
         }),
         .semantic_tree_enabled = opts.config.semantic_tree,

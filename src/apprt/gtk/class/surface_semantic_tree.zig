@@ -14,11 +14,13 @@ const Presenter = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const glib = @import("glib");
+const gio = @import("gio");
 const gobject = @import("gobject");
 const gtk = @import("gtk");
 
 const osc508 = @import("../../../terminal/main.zig").osc508;
 const unicode = @import("../../../unicode/main.zig");
+const gtk_version = @import("../gtk_version.zig");
 const scale_util = @import("../scale.zig");
 const Common = @import("../class.zig").Common;
 const Application = @import("application.zig").Application;
@@ -271,8 +273,10 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
                 const new_parent = parent_of.get(id);
                 break :blk platformRole(node) == obj.private().role and
                     isSecret(node) == (obj.private().secret != null) and
+                    (node.num != null) == obj.private().range and
                     // One that no longer has actions keeps its place.
                     (obj.private().actor != null or !needsActor(node, snap.?.accepts)) and
+                    (obj.private().editable or !needsEditable(node, snap.?.accepts)) and
                     new_parent == obj.private().parent_id;
             };
             if (keep) continue;
@@ -957,6 +961,12 @@ pub const SemanticNode = extern struct {
         secret: ?*SecretField = null,
         /// Stands in for a node with actions. The surface owns it.
         actor: ?*Actor = null,
+        /// Whether it has a number, and an actor whose text can be set. GTK
+        /// decides by type.
+        range: bool = false,
+        editable: bool = false,
+        /// Whether the program takes a new text at the moment.
+        takes_text: bool = false,
         parent_id: ?u32 = null,
         first_child: ?*Self = null,
         next: ?*gtk.Accessible = null,
@@ -967,19 +977,35 @@ pub const SemanticNode = extern struct {
         text: [:0]const u8 = "",
         caret: c_uint = 0,
         sel: ?[2]c_uint = null,
+        /// Where the value starts in the text. The label comes before it.
+        value_start: c_uint = 0,
+        /// What the text becomes once the program does what it's asked.
+        /// Owned.
+        wanted: ?[:0]const u8 = null,
+        wanted_source: ?c_uint = null,
+        /// The groups that the program's own actions are in, owned, and a
+        /// hash of those actions.
+        customs: std.ArrayList([:0]const u8) = .empty,
+        customs_hash: u64 = 0,
 
         pub var offset: c_int = 0;
     };
 
     fn new(surface: *Surface, node: *const osc508.Node, accepts: osc508.Accepts) *Self {
-        const self = gobject.ext.newInstance(Self, .{});
+        const range = node.num != null;
+        const self = if (range)
+            gobject.ext.newInstance(RangeNode, .{}).as(Self)
+        else
+            gobject.ext.newInstance(Self, .{});
         const p = self.private();
         p.id = node.id;
+        p.range = range;
         p.surface = surface;
         p.role = platformRole(node);
         if (isSecret(node)) {
             p.secret = .new(self, surface);
         } else if (needsActor(node, accepts)) {
+            p.editable = needsEditable(node, accepts);
             p.actor = .new(self, surface);
         }
         // Hidden until it's linked into the tree, so that showing it
@@ -999,6 +1025,10 @@ pub const SemanticNode = extern struct {
     /// Unlink it and drop the presenter's reference.
     fn release(self: *Self) void {
         const p = self.private();
+        if (p.wanted_source) |id| {
+            if (glib.Source.remove(id) == 0) log.warn("unable to remove the source", .{});
+            p.wanted_source = null;
+        }
         p.surface = null;
         p.first_child = null;
         p.next = null;
@@ -1035,11 +1065,17 @@ pub const SemanticNode = extern struct {
         if (p.secret) |secret| {
             realizeStandIn(secret.as(gtk.Widget));
             enableActions(secret.as(gtk.Widget), node, accepts);
+            self.offerCustomActions(secret.as(gtk.Widget), node, accepts);
+            secret.setEditable(setsText(node, accepts));
         }
         if (p.actor) |actor| {
             realizeStandIn(actor.as(gtk.Widget));
             enableActions(actor.as(gtk.Widget), node, accepts);
+            self.offerCustomActions(actor.as(gtk.Widget), node, accepts);
         }
+        p.takes_text = setsText(node, accepts);
+        // This is the answer to what the program was asked.
+        if (p.wanted_source == null) self.setWanted(null);
 
         // Properties.
         setString(acc, .label, label);
@@ -1094,6 +1130,7 @@ pub const SemanticNode = extern struct {
         const caret = if (sel) |s| s[1] else count;
         const caret_changed = caret != p.caret;
         p.caret = caret;
+        p.value_start = start;
         p.sel = sel;
         if (isTextField(node)) {
             const at = self.as(gtk.AccessibleText);
@@ -1102,12 +1139,121 @@ pub const SemanticNode = extern struct {
         }
     }
 
+    /// Ask the program to do something. Returns whether it was asked. The
+    /// update that it sends next is the answer.
+    fn ask(self: *Self, action: osc508.Action) bool {
+        const p = self.private();
+        const surface = p.surface orelse return false;
+        const core = surface.core() orelse return false;
+        return core.semanticTreeAction(p.id, action) catch |err| {
+            log.warn("unable to send an action err={}", .{err});
+            return false;
+        };
+    }
+
+    /// Offers the program's own actions of the node.
+    fn offerCustomActions(
+        self: *Self,
+        widget: *gtk.Widget,
+        node: *const osc508.Node,
+        accepts: osc508.Accepts,
+    ) void {
+        const p = self.private();
+        const actions = if (accepts.numeric) node.custom_actions else &.{};
+        var hasher: std.hash.Wyhash = .init(0);
+        for (actions) |a| {
+            hasher.update(std.mem.asBytes(&a.id));
+            hasher.update(a.label);
+            hasher.update("\n");
+        }
+        const hash = if (actions.len == 0) 0 else hasher.final();
+        if (hash == p.customs_hash) return;
+        p.customs_hash = hash;
+
+        const alloc = Application.default().allocator();
+        for (p.customs.items) |prefix| {
+            widget.insertActionGroup(prefix, null);
+            alloc.free(prefix);
+        }
+        p.customs.clearRetainingCapacity();
+        insertCustomActions(alloc, widget, actions, &p.customs) catch |err| {
+            log.warn("unable to offer actions err={}", .{err});
+        };
+    }
+
+    //-----------------------------------------------------------
+    // Setting the text
+    //
+    // GTK only lets AT-SPI change the text of an editable widget. It takes
+    // away the old text before it gives the new one, and the program
+    // shouldn't see a field that's empty in between, so it's asked once GTK
+    // is done.
+
+    fn setWanted(self: *Self, text: ?[:0]const u8) void {
+        const p = self.private();
+        if (p.wanted) |old| Application.default().allocator().free(old);
+        p.wanted = text;
+    }
+
+    fn wantedText(self: *Self) [:0]const u8 {
+        const p = self.private();
+        return p.wanted orelse p.text;
+    }
+
+    /// Replace the characters from `start` to `end` in the text.
+    fn replaceText(self: *Self, start: usize, end: usize, text: []const u8) void {
+        const p = self.private();
+        if (p.surface == null) return;
+        const alloc = Application.default().allocator();
+        const old = self.wantedText();
+        const a = unicode.utf8.cpToByte(old, start);
+        const b = @max(a, unicode.utf8.cpToByte(old, end));
+        self.setWanted(std.mem.concatWithSentinel(alloc, u8, &.{ old[0..a], text, old[b..] }, 0) catch return);
+        if (p.wanted_source == null) {
+            p.wanted_source = glib.idleAddFull(glib.PRIORITY_HIGH_IDLE, wantedCallback, self, null);
+        }
+    }
+
+    fn wantedCallback(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
+        const p = self.private();
+        p.wanted_source = null;
+        if (p.wanted) |text| _ = self.ask(.{ .set_value = text });
+        return 0;
+    }
+
+    fn initEditable(iface: *gtk.EditableInterface) callconv(.c) void {
+        iface.f_do_insert_text = &insertText;
+        iface.f_do_delete_text = &deleteText;
+    }
+
+    fn insertText(editable: *gtk.Editable, text: [*:0]const u8, len: c_int, position: *c_int) callconv(.c) void {
+        const self = fromAccessible(editable.as(gtk.Accessible)) orelse return;
+        const p = self.private();
+        // A password isn't known, so it can only be replaced as a whole.
+        if (!p.takes_text or (p.secret != null and p.wanted == null)) return;
+        const slice = if (len < 0) std.mem.span(text) else text[0..@intCast(len)];
+        const at = @min(@as(usize, @intCast(@max(position.*, 0))), unicode.utf8.cpCount(self.wantedText()));
+        self.replaceText(at, at, slice);
+        position.* = std.math.lossyCast(c_int, at + unicode.utf8.cpCount(slice));
+    }
+
+    fn deleteText(editable: *gtk.Editable, start: c_int, end: c_int) callconv(.c) void {
+        const self = fromAccessible(editable.as(gtk.Accessible)) orelse return;
+        const p = self.private();
+        if (!p.takes_text or (p.secret != null and (start != 0 or end != -1))) return;
+        self.replaceText(@intCast(@max(start, 0)), if (end < 0) std.math.maxInt(usize) else @intCast(end), "");
+    }
+
     fn finalize(self: *Self) callconv(.c) void {
         const alloc = Application.default().allocator();
         const p = self.private();
         if (p.at_context) |ctx| ctx.as(gobject.Object).unref();
         p.at_context = null;
         if (p.text.len > 0) alloc.free(p.text);
+        self.setWanted(null);
+        for (p.customs.items) |prefix| alloc.free(prefix);
+        p.customs.deinit(alloc);
         gobject.Object.virtual_methods.finalize.call(Class.parent, self.as(Parent));
     }
 
@@ -1126,6 +1272,7 @@ pub const SemanticNode = extern struct {
     /// The node that this is, or that this stands in for.
     fn fromAccessible(acc: *gtk.Accessible) ?*Self {
         if (gobject.ext.cast(Actor, acc)) |actor| return actor.private().node;
+        if (gobject.ext.cast(SecretField, acc)) |secret| return secret.private().node;
         return gobject.ext.cast(Self, acc);
     }
 
@@ -1191,13 +1338,46 @@ pub const SemanticNode = extern struct {
         iface.f_get_contents_at = &getContentsAt;
         iface.f_get_caret_position = &getCaretPosition;
         iface.f_get_selection = &getSelection;
+        // The interface is smaller in older versions.
+        if (gtk_version.runtimeAtLeast(4, 22, 0)) {
+            iface.f_set_caret_position = &setCaretPosition;
+            iface.f_set_selection = &setSelection;
+        }
+    }
+
+    fn setCaretPosition(at: *gtk.AccessibleText, offset: c_uint) callconv(.c) c_int {
+        const self = fromAccessible(at.as(gtk.Accessible)) orelse return 0;
+        return @intFromBool(self.select(offset, offset));
+    }
+
+    fn setSelection(at: *gtk.AccessibleText, i: usize, range: *gtk.AccessibleTextRange) callconv(.c) c_int {
+        const self = fromAccessible(at.as(gtk.Accessible)) orelse return 0;
+        // A selection that goes backwards has a negative length.
+        return @intFromBool(i == 0 and self.select(range.f_start, range.f_start +% range.f_length));
+    }
+
+    /// These count from the start of the text, and the program from that of
+    /// the value.
+    fn select(self: *Self, anchor: usize, focus: usize) bool {
+        const p = self.private();
+        if (@min(anchor, focus) < p.value_start or @max(anchor, focus) > unicode.utf8.cpCount(p.text)) return false;
+        return self.ask(.{ .set_selection = .{
+            .anchor = @intCast(anchor - p.value_start),
+            .focus = @intCast(focus - p.value_start),
+        } });
+    }
+
+    fn initAccessibleRange(iface: *gtk.AccessibleRangeInterface) callconv(.c) void {
+        iface.f_set_current_value = &setCurrentValue;
+    }
+
+    fn setCurrentValue(range: *gtk.AccessibleRange, value: f64) callconv(.c) c_int {
+        const self = fromAccessible(range.as(gtk.Accessible)) orelse return 0;
+        return @intFromBool(self.ask(.{ .set_number = value }));
     }
 
     fn textOfAccessible(at: *gtk.AccessibleText) ?*Private {
-        const self = if (gobject.ext.cast(Actor, at)) |actor|
-            actor.private().node orelse return null
-        else
-            gobject.ext.cast(Self, at) orelse return null;
+        const self = fromAccessible(at.as(gtk.Accessible)) orelse return null;
         return self.private();
     }
 
@@ -1282,6 +1462,28 @@ pub const SemanticNode = extern struct {
     };
 };
 
+/// A node with a number. GTK decides by type whether an object has one.
+const RangeNode = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = SemanticNode;
+    pub const Implements = [_]type{gtk.AccessibleRange};
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticRangeNode",
+        .implements = &.{
+            gobject.ext.implement(gtk.AccessibleRange, .{ .init = &SemanticNode.initAccessibleRange }),
+        },
+    });
+
+    pub const as = Common(Self, null).as;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        pub const Instance = Self;
+        pub const as = Common(Self, null).Class.as;
+    };
+};
+
 //---------------------------------------------------------------
 // Actions
 
@@ -1310,9 +1512,124 @@ fn lists(node: *const osc508.Node, action: osc508.Standard) bool {
 /// Whether the program wants to be told about any action of the node.
 fn needsActor(node: *const osc508.Node, accepts: osc508.Accepts) bool {
     // A secret already has a widget, which has the actions.
-    if (!accepts.numeric or isSecret(node)) return false;
+    if (isSecret(node)) return false;
+    if (setsText(node, accepts)) return true;
+    if (!accepts.numeric) return false;
+    if (node.custom_actions.len > 0) return true;
     for (action_names) |a| if (lists(node, a[0])) return true;
     return false;
+}
+
+/// Whether the text of the node can be set.
+fn setsText(node: *const osc508.Node, accepts: osc508.Accepts) bool {
+    return accepts.text and isTextField(node) and node.accepts("set_value");
+}
+
+/// Whether that needs a widget of its own. A secret's always takes text.
+fn needsEditable(node: *const osc508.Node, accepts: osc508.Accepts) bool {
+    return !isSecret(node) and setsText(node, accepts);
+}
+
+/// The name of one of the program's own actions. GTK gives AT-SPI nothing but
+/// the name of an action, so the label has to be in it, and it has to have a
+/// dot after the name of a group. Up to 4.22 a name can be any text, and then
+/// a label without a dot gets one at the end, where speech takes it for a full
+/// stop. Later ones only take letters, digits and a few signs of ASCII.
+fn customActionName(alloc: Allocator, label: []const u8, id: u16, any_text: bool) Allocator.Error![:0]const u8 {
+    if (any_text and label.len > 0) {
+        const dot = if (std.mem.indexOfScalar(u8, label, '.') == null) "." else "";
+        return try std.mem.concatWithSentinel(alloc, u8, &.{ label, dot }, 0);
+    }
+    const z = try alloc.dupeSentinel(u8, label, 0);
+    defer alloc.free(z);
+    const ascii = glib.strToAscii(z, "C");
+    defer glib.free(ascii);
+    var name: std.ArrayList(u8) = .empty;
+    defer name.deinit(alloc);
+    var unknown = false;
+    for (std.mem.span(ascii)) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '.') {
+            try name.append(alloc, c);
+        } else if (name.getLastOrNull()) |last| {
+            if (last != '-') try name.append(alloc, '-');
+        }
+        if (c == '?') unknown = true;
+    }
+    const text = std.mem.trimEnd(u8, name.items, "-");
+    // What's left of a label in another script can mislead.
+    if (text.len == 0 or (unknown and std.mem.indexOfScalar(u8, label, '?') == null)) {
+        return try std.fmt.allocPrintSentinel(alloc, "custom.{}", .{id}, 0);
+    }
+    return try std.fmt.allocPrintSentinel(alloc, "custom.{s}", .{text}, 0);
+}
+
+/// Adds the actions to the widget, in groups whose names go in `prefixes`.
+/// Those with the same label get a number, as a screen reader can only tell
+/// them apart by name.
+fn insertCustomActions(
+    alloc: Allocator,
+    widget: *gtk.Widget,
+    actions: []const osc508.CustomAction,
+    prefixes: *std.ArrayList([:0]const u8),
+) Allocator.Error!void {
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const any_text = gtk_version.runtimeUntil(4, 23, 0);
+    const names = try customActionNames(tmp, actions, any_text);
+
+    var groups: std.array_hash_map.String(*gio.SimpleActionGroup) = .empty;
+    defer for (groups.values()) |group| group.unref();
+    for (actions, names) |a, name| {
+        const dot = std.mem.indexOfScalar(u8, name, '.').?;
+        const entry = try groups.getOrPut(tmp, name[0..dot]);
+        if (!entry.found_existing) entry.value_ptr.* = .new();
+        const action: *gio.SimpleAction = .new(name[dot + 1 ..], null);
+        defer action.unref();
+        action.as(gobject.Object).setData("ghostty-osc508-id", @ptrFromInt(a.id));
+        _ = gobject.signalConnectObject(
+            action.as(gobject.TypeInstance),
+            "activate",
+            @ptrCast(&activateCustomAction),
+            widget.as(gobject.Object),
+            .{},
+        );
+        entry.value_ptr.*.as(gio.ActionMap).addAction(action.as(gio.Action));
+    }
+    try prefixes.ensureUnusedCapacity(alloc, groups.count());
+    for (groups.keys(), groups.values()) |prefix, group| {
+        const owned = try alloc.dupeSentinel(u8, prefix, 0);
+        prefixes.appendAssumeCapacity(owned);
+        widget.insertActionGroup(owned, group.as(gio.ActionGroup));
+    }
+}
+
+fn customActionNames(
+    arena: Allocator,
+    actions: []const osc508.CustomAction,
+    any_text: bool,
+) Allocator.Error![]const [:0]const u8 {
+    const names = try arena.alloc([:0]const u8, actions.len);
+    for (actions, names, 0..) |a, *name, i| {
+        name.* = try customActionName(arena, a.label, a.id, any_text);
+        var n: usize = 2;
+        while (for (names[0..i]) |other| {
+            if (std.mem.eql(u8, other, name.*)) break true;
+        } else false) : (n += 1) {
+            const label = if (a.label.len == 0)
+                try std.fmt.allocPrint(arena, "custom.{} {}", .{ a.id, n })
+            else
+                try std.fmt.allocPrint(arena, "{s} {}", .{ a.label, n });
+            name.* = try customActionName(arena, label, a.id, any_text);
+        }
+    }
+    return names;
+}
+
+fn activateCustomAction(action: *gio.SimpleAction, _: ?*glib.Variant, widget: *gtk.Widget) callconv(.c) void {
+    const node = SemanticNode.fromAccessible(widget.as(gtk.Accessible)) orelse return;
+    const id = @intFromPtr(action.as(gobject.Object).getData("ghostty-osc508-id"));
+    _ = node.ask(.{ .custom = @intCast(id) });
 }
 
 fn installActions(class: *gtk.Widget.Class) void {
@@ -1326,21 +1643,10 @@ fn enableActions(widget: *gtk.Widget, node: *const osc508.Node, accepts: osc508.
     }
 }
 
-/// The update that the program sends next is the answer.
 fn activateAction(widget: *gtk.Widget, name: [*:0]const u8, _: ?*glib.Variant) callconv(.c) void {
-    const node: *SemanticNode = (if (gobject.ext.cast(Actor, widget)) |actor|
-        actor.private().node
-    else if (gobject.ext.cast(SecretField, widget)) |secret|
-        secret.private().node
-    else
-        null) orelse return;
-    const p = node.private();
-    const surface = p.surface orelse return;
-    const core = surface.core() orelse return;
+    const node = SemanticNode.fromAccessible(widget.as(gtk.Accessible)) orelse return;
     for (action_names) |a| if (std.mem.eql(u8, std.mem.span(name), a[1])) {
-        _ = core.semanticTreeAction(p.id, .{ .standard = a[0] }) catch |err| {
-            log.warn("unable to send an action err={}", .{err});
-        };
+        _ = node.ask(.{ .standard = a[0] });
         return;
     };
 }
@@ -1386,7 +1692,13 @@ const Actor = extern struct {
     };
 
     fn new(node: *SemanticNode, surface: *Surface) *Self {
-        const self = gobject.ext.newInstance(Self, .{});
+        const p = node.private();
+        const self = if (p.editable)
+            gobject.ext.newInstance(EditableActor, .{}).as(Self)
+        else if (p.range)
+            gobject.ext.newInstance(RangeActor, .{}).as(Self)
+        else
+            gobject.ext.newInstance(Self, .{});
         self.private().node = node;
         addStandIn(self.as(gtk.Widget), surface);
         return self;
@@ -1423,6 +1735,98 @@ const Actor = extern struct {
         }
 
         pub const as = C.Class.as;
+    };
+};
+
+/// One whose node has a number.
+const RangeActor = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = Actor;
+    pub const Implements = [_]type{gtk.AccessibleRange};
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticRangeActor",
+        .implements = &.{
+            gobject.ext.implement(gtk.AccessibleRange, .{ .init = &SemanticNode.initAccessibleRange }),
+        },
+    });
+
+    pub const as = Common(Self, null).as;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        pub const Instance = Self;
+        pub const as = Common(Self, null).Class.as;
+    };
+};
+
+/// One whose node has a text that can be set.
+const EditableActor = extern struct {
+    const Self = @This();
+    parent_instance: Parent,
+    pub const Parent = Actor;
+    pub const Implements = [_]type{gtk.Editable};
+    pub const getGObjectType = gobject.ext.defineClass(Self, .{
+        .name = "GhosttySemanticEditableActor",
+        .classInit = &Class.init,
+        .implements = &.{
+            gobject.ext.implement(gtk.Editable, .{ .init = &initEditable }),
+        },
+    });
+
+    fn initEditable(iface: *gtk.EditableInterface) callconv(.c) void {
+        SemanticNode.initEditable(iface);
+        iface.f_get_text = &getText;
+        iface.f_get_selection_bounds = &getSelectionBounds;
+        iface.f_set_selection_bounds = &setSelectionBounds;
+    }
+
+    fn getText(editable: *gtk.Editable) callconv(.c) [*:0]const u8 {
+        const node = SemanticNode.fromAccessible(editable.as(gtk.Accessible)) orelse return "";
+        return node.wantedText();
+    }
+
+    fn getSelectionBounds(editable: *gtk.Editable, start: ?*c_int, end: ?*c_int) callconv(.c) c_int {
+        const node = SemanticNode.fromAccessible(editable.as(gtk.Accessible)) orelse return 0;
+        const p = node.private();
+        const sel = p.sel orelse .{ p.caret, p.caret };
+        if (start) |v| v.* = std.math.lossyCast(c_int, @min(sel[0], sel[1]));
+        if (end) |v| v.* = std.math.lossyCast(c_int, @max(sel[0], sel[1]));
+        return @intFromBool(sel[0] != sel[1]);
+    }
+
+    /// GTK uses the accessible text for this.
+    fn setSelectionBounds(_: *gtk.Editable, _: c_int, _: c_int) callconv(.c) void {}
+
+    fn getProperty(self: *Self, id: c_uint, value: *gobject.Value, _: *gobject.ParamSpec) callconv(.c) void {
+        const node = SemanticNode.fromAccessible(self.as(gtk.Accessible)) orelse return;
+        const p = node.private();
+        switch (@as(gtk.EditableProperties, @fromBackingInt(@as(c_int, @intCast(id - 1))))) {
+            .prop_text => value.setString(node.wantedText()),
+            .prop_cursor_position => value.setInt(std.math.lossyCast(c_int, p.caret)),
+            .prop_selection_bound => value.setInt(std.math.lossyCast(c_int, if (p.sel) |sel| sel[0] else p.caret)),
+            .prop_editable => value.setBoolean(@intFromBool(p.takes_text)),
+            .prop_width_chars, .prop_max_width_chars => value.setInt(-1),
+            else => {},
+        }
+    }
+
+    /// GTK sets the defaults as it makes one.
+    fn setProperty(_: *Self, _: c_uint, _: *const gobject.Value, _: *gobject.ParamSpec) callconv(.c) void {}
+
+    pub const as = Common(Self, null).as;
+
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        pub const Instance = Self;
+
+        fn init(class: *Class) callconv(.c) void {
+            gobject.Object.virtual_methods.get_property.implement(class, &getProperty);
+            gobject.Object.virtual_methods.set_property.implement(class, &setProperty);
+            _ = gtk.Editable.installProperties(class.as(gobject.Object.Class), 1);
+        }
+
+        pub const as = Common(Self, null).Class.as;
     };
 };
 
@@ -1505,6 +1909,11 @@ const SecretField = extern struct {
         _ = gtk.Editable.delegateSetProperty(self.as(gobject.Object), id, value, pspec);
     }
 
+    fn setEditable(self: *Self, editable: bool) void {
+        const text = self.private().text orelse return;
+        text.as(gtk.Editable).setEditable(@intFromBool(editable));
+    }
+
     /// The node as GTK sees any other.
     fn nodeOf(acc: *gtk.Accessible) ?*gtk.Accessible {
         const self = gobject.ext.cast(Self, acc) orelse return null;
@@ -1584,6 +1993,7 @@ const SecretField = extern struct {
     }
 
     fn initEditable(iface: *gtk.EditableInterface) callconv(.c) void {
+        SemanticNode.initEditable(iface);
         iface.f_get_delegate = &getDelegate;
     }
 
@@ -1972,11 +2382,39 @@ test "nodes that need a widget for their actions" {
     try testing.expect(needsActor(&click, .{ .numeric = true }));
     try testing.expect(!needsActor(&click, .{ .text = true }));
     try testing.expect(!needsActor(&none, .{ .numeric = true }));
-    try testing.expect(!needsActor(&text, .{ .numeric = true, .text = true }));
+    try testing.expect(needsActor(&text, .{ .text = true }) and !needsActor(&text, .{ .numeric = true }));
+    const custom: osc508.Node = .{ .id = 5, .role = "listitem", .custom_actions = &.{.{ .id = 7, .label = "Stage" }} };
+    try testing.expect(needsActor(&custom, .{ .numeric = true }) and !needsActor(&custom, .{ .text = true }));
     const password: osc508.Node = .{ .id = 4, .role = "textbox", .protected = true, .actions = &.{"click"} };
     try testing.expect(!needsActor(&password, .{ .numeric = true }));
+    const secret: osc508.Node = .{ .id = 6, .role = "textbox", .protected = true, .actions = &.{"set_value"} };
+    try testing.expect(setsText(&secret, .{ .text = true }) and !needsEditable(&secret, .{ .text = true }));
+    try testing.expect(needsEditable(&text, .{ .text = true }));
     try testing.expect(lists(&click, .focus) and !lists(&click, .click));
     // The names that Orca looks for.
     try testing.expectEqualStrings("click", action_names[0][1]);
     for (action_names) |a| if (a[0] == .show_context_menu) try testing.expectEqualStrings("show-context-menu", a[1]);
+}
+
+test "the names of a program's own actions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const actions = [_]osc508.CustomAction{
+        .{ .id = 7, .label = "Stage" },
+        .{ .id = 8, .label = "Discard changes" },
+        .{ .id = 9, .label = "Stage" },
+        .{ .id = 10, .label = "\u{d6}ppna main.py" },
+        .{ .id = 11, .label = "" },
+        .{ .id = 12, .label = "\u{6253}\u{5f00}" },
+        .{ .id = 13, .label = "Why?" },
+    };
+    const any = [_][]const u8{
+        "Stage.", "Discard changes.", "Stage 2.", "\u{d6}ppna main.py", "custom.11", "\u{6253}\u{5f00}.", "Why?.",
+    };
+    const plain = [_][]const u8{
+        "custom.Stage", "custom.Discard-changes", "custom.Stage-2", "custom.Oppna-main.py", "custom.11", "custom.12", "custom.Why",
+    };
+    for (any, try customActionNames(alloc, &actions, true)) |want, got| try testing.expectEqualStrings(want, got);
+    for (plain, try customActionNames(alloc, &actions, false)) |want, got| try testing.expectEqualStrings(want, got);
 }
