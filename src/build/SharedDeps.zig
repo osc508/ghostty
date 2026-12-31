@@ -732,6 +732,7 @@ fn addGtk(
         .{ "graphene", "graphene1" },
         .{ "gsk", "gsk4" },
         .{ "gtk", "gtk4" },
+        .{ "pango", "pango1" },
         .{ "xlib", "xlib2" },
     };
     inline for (gobject_imports) |import| {

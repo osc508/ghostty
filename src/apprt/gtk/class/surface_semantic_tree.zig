@@ -13,6 +13,7 @@ const Presenter = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const gdk = @import("gdk");
 const glib = @import("glib");
 const gio = @import("gio");
 const gobject = @import("gobject");
@@ -28,6 +29,8 @@ const Surface = @import("surface.zig").Surface;
 const CoreSurface = @import("../../../Surface.zig");
 const Snapshot = CoreSurface.SemanticTreeSnapshot;
 const Headers = @import("surface_semantic_headers.zig").News;
+const semantic_text = @import("surface_semantic_text.zig");
+const i18n = @import("../../../os/i18n.zig");
 
 const log = std.log.scoped(.gtk_ghostty_semantic_tree);
 
@@ -56,7 +59,30 @@ headers: Headers = .{},
 active_said: ?struct { id: u32, hash: u64 } = null,
 
 /// What each live region said last time.
-live: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+live: std.AutoHashMapUnmanaged(u32, LiveText) = .empty,
+
+/// The name and description of the node that the user is at.
+name: ?Name = null,
+
+/// The text of that node and the caret in it, if it has one.
+text: ?CaretText = null,
+
+/// How the caret moved, if a screen reader still has to be told what it moved
+/// to, and when that is.
+move: semantic_text.Move = .none,
+move_due: i64 = 0,
+moved_at: i64 = 0,
+
+/// The last key.
+key: struct {
+    time: i64 = 0,
+    /// Nothing has moved since.
+    pending: bool = false,
+    /// Orca doesn't know what it does.
+    unknown: bool = false,
+    /// It can add or remove a line.
+    edits: bool = false,
+} = .{},
 
 /// Whether the tree stands in for the text of the surface.
 replaces_text: bool = false,
@@ -80,6 +106,47 @@ end: ?i64 = null,
 later_source: ?c_uint = null,
 later: i64 = 0,
 
+const LiveText = struct {
+    text: []const u8,
+    /// When it was last announced
+    time: i64 = never,
+};
+
+/// Longer ago than anything that's waited for, and still far enough from the
+/// end of the range to add to.
+const never: i64 = -std.time.us_per_day;
+
+/// All texts are owned.
+const Name = struct {
+    id: u32,
+    text: []const u8,
+    description: []const u8,
+    /// The last ones that Orca took notice of.
+    heard: []const u8,
+    noticed: []const u8,
+    /// Which of them we have to say.
+    name_due: bool = false,
+    description_due: bool = false,
+    /// When it changed, if there's something to say.
+    changed: ?i64 = null,
+    /// When a change was last said.
+    said: i64 = never,
+
+    fn deinit(self: *Name, alloc: Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.description);
+        alloc.free(self.heard);
+        alloc.free(self.noticed);
+    }
+};
+
+const CaretText = struct {
+    id: u32,
+    /// Owned
+    text: []const u21,
+    sel: std.meta.Child(@FieldType(osc508.Node, "sel")),
+};
+
 pub fn deinit(self: *Presenter, alloc: Allocator) void {
     if (self.refresh_source) |id| {
         if (glib.Source.remove(id) == 0) log.warn("unable to remove the refresh source", .{});
@@ -100,6 +167,9 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
     if (self.left) |node| node.release();
     self.left = null;
     self.clearLive(alloc);
+    self.clearName(alloc);
+    self.clearText(alloc);
+    self.move = .none;
     self.headers.deinit(alloc);
     self.root = null;
     self.focused = null;
@@ -110,8 +180,18 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
 
 fn clearLive(self: *Presenter, alloc: Allocator) void {
     var it = self.live.valueIterator();
-    while (it.next()) |text| alloc.free(text.*);
+    while (it.next()) |old| alloc.free(old.text);
     self.live.clearRetainingCapacity();
+}
+
+fn clearName(self: *Presenter, alloc: Allocator) void {
+    if (self.name) |*name| name.deinit(alloc);
+    self.name = null;
+}
+
+fn clearText(self: *Presenter, alloc: Allocator) void {
+    if (self.text) |text| alloc.free(text.text);
+    self.text = null;
 }
 
 /// Something asked what's in the surface, so ask programs for trees. GTK
@@ -412,10 +492,13 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
             frame.w,
             frame.h,
         };
-        p.focusable = isFocusable(node);
-        obj.update(
+        // A program can put the focus on anything, such as a list without
+        // items.
+        p.focusable = isFocusable(node) or node.id == self.focus_id;
+        try obj.update(
+            tmp,
             node,
-            try platformLabel(tmp, node, &by_id),
+            try fullLabel(tmp, &s.tree, node, &by_id),
             try withHeaders(
                 tmp,
                 if (obj == leaving) leaving_text else self.headers.textFor(node.id),
@@ -448,6 +531,16 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         obj.as(gtk.Accessible).setAccessibleParent(parent, p.next);
     }
 
+    it = self.nodes.iterator();
+    while (it.next()) |entry| {
+        var related: std.ArrayList(*gtk.Accessible) = .empty;
+        for (by_id.get(entry.key_ptr.*).?.controls) |id| {
+            const other = self.nodes.get(id) orelse continue;
+            try related.append(tmp, other.presented());
+        }
+        setNodesRelation(entry.value_ptr.*.as(gtk.Accessible), .controls, related.items);
+    }
+
     // Now that GTK can find them, show the new nodes, which also tells
     // GTK that they were added.
     for (added.items) |obj| setHidden(obj.as(gtk.Accessible), false);
@@ -469,6 +562,9 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         const node = by_id.get(obj.private().id).?;
         setString(obj.as(gtk.Accessible), .description, try platformDescription(tmp, node, &by_id));
     };
+    try self.findMoved(alloc, tmp, focus_node);
+    try self.presentMove(tmp, surface);
+    try self.presentName(alloc, tmp, surface, s, &by_id, focus_node);
     try self.announceActive(tmp, surface, s, &by_id, &shown);
     const moved = old_focus != null and old_focus != self.focus_id;
     try self.announceLive(alloc, tmp, surface, first, moved, s, &by_id, &shown);
@@ -508,6 +604,231 @@ fn updateFocus(self: *Presenter, surface: *Surface) void {
 }
 
 //---------------------------------------------------------------
+// What Orca doesn't say by itself
+
+/// When the node that the user is at gets another name, they have to hear it
+/// (§11.2). Orca says so by itself, unless the name is much like the one before
+/// or it's that of a combo box. If the description changed as well, which can
+/// have the value in it, Orca only says the name. It treats a description that
+/// changed by itself like a name.
+fn presentName(
+    self: *Presenter,
+    alloc: Allocator,
+    tmp: Allocator,
+    surface: *Surface,
+    s: *const Snapshot,
+    by_id: *const Nodes,
+    focus: ?*const osc508.Node,
+) Allocator.Error!void {
+    const node = focus orelse return self.clearName(alloc);
+    const text = try fullLabel(tmp, &s.tree, node, by_id) orelse "";
+    const description = try platformDescription(tmp, node, by_id) orelse "";
+    if (self.name == null or self.name.?.id != node.id) {
+        self.clearName(alloc);
+        const owned = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned);
+        const heard = try alloc.dupe(u8, text);
+        errdefer alloc.free(heard);
+        const noticed = try alloc.dupe(u8, description);
+        errdefer alloc.free(noticed);
+        self.name = .{
+            .id = node.id,
+            .text = owned,
+            .heard = heard,
+            .noticed = noticed,
+            .description = try alloc.dupe(u8, description),
+        };
+        return;
+    }
+
+    const name = &self.name.?;
+    const now = glib.getMonotonicTime();
+    const described = !eql(name.description, description);
+    if (described) try replace(alloc, &name.description, description);
+    const renamed = !eql(name.text, text);
+    if (renamed) {
+        try replace(alloc, &name.text, text);
+        name.name_due = eql(node.role, "combobox") or
+            try semantic_text.orcaSkips(tmp, name.heard, text);
+        if (!name.name_due) {
+            try replace(alloc, &name.heard, text);
+            try replace(alloc, &name.noticed, description);
+            if (described) name.description_due = true;
+        } else if (described) {
+            name.description_due = eql(node.role, "combobox") or
+                try semantic_text.orcaSkips(tmp, name.noticed, description);
+        }
+    } else if (described) {
+        name.description_due = try semantic_text.orcaSkips(tmp, name.noticed, description);
+    }
+    if (renamed or described) {
+        if (!name.description_due) try replace(alloc, &name.noticed, description);
+        if (!name.name_due and !name.description_due) {
+            name.changed = null;
+            name.said = now;
+        } else if (name.changed == null) {
+            name.changed = now;
+        }
+    }
+    const since = name.changed orelse return;
+    // A moment for it to settle. A name that keeps changing while the user does
+    // nothing is only said now and then.
+    const gap: i64 = if (self.key.time > name.said) 500 else 5000;
+    const due = @max(since + 150 * std.time.us_per_ms, name.said + gap * std.time.us_per_ms);
+    if (now < due) return self.refreshAt(surface, due);
+    var out: std.ArrayList(u8) = .empty;
+    if (name.name_due) {
+        try out.appendSlice(tmp, text);
+    }
+    if (name.description_due and description.len > 0) {
+        if (out.items.len > 0) try out.appendSlice(tmp, ", ");
+        try out.appendSlice(tmp, description);
+    }
+    name.name_due = false;
+    name.description_due = false;
+    name.changed = null;
+    name.said = now;
+    if (out.items.len > 0) self.announce(tmp, surface, out.items, false);
+}
+
+fn replace(alloc: Allocator, owned: *[]const u8, text: []const u8) Allocator.Error!void {
+    const new = try alloc.dupe(u8, text);
+    alloc.free(owned.*);
+    owned.* = new;
+}
+
+/// The user pressed a key, or an input method gave some text.
+pub fn keyPressed(self: *Presenter, keyval: c_uint, mods: gdk.ModifierType) void {
+    // Orca reads the line or character that these move to. With Ctrl, it takes
+    // some of them for something else. With Escape, the caret can go back a
+    // character as this ends a mode.
+    const known = switch (keyval) {
+        gdk.KEY_Up,
+        gdk.KEY_KP_Up,
+        gdk.KEY_Down,
+        gdk.KEY_KP_Down,
+        gdk.KEY_Page_Up,
+        gdk.KEY_KP_Page_Up,
+        gdk.KEY_Page_Down,
+        gdk.KEY_KP_Page_Down,
+        => !mods.control_mask,
+        gdk.KEY_Left,
+        gdk.KEY_KP_Left,
+        gdk.KEY_Right,
+        gdk.KEY_KP_Right,
+        gdk.KEY_Home,
+        gdk.KEY_KP_Home,
+        gdk.KEY_End,
+        gdk.KEY_KP_End,
+        gdk.KEY_Escape,
+        => true,
+        else => false,
+    };
+    const edits = switch (keyval) {
+        gdk.KEY_Return,
+        gdk.KEY_KP_Enter,
+        gdk.KEY_ISO_Enter,
+        gdk.KEY_BackSpace,
+        gdk.KEY_Delete,
+        gdk.KEY_KP_Delete,
+        gdk.KEY_Tab,
+        gdk.KEY_KP_Tab,
+        gdk.KEY_ISO_Left_Tab,
+        => true,
+        else => false,
+    };
+    self.key = .{
+        .time = glib.getMonotonicTime(),
+        .pending = true,
+        .unknown = !known,
+        .edits = edits,
+    };
+    if (known) self.move = .none;
+}
+
+/// Orca reads the text at the caret after the arrow keys and their like, and
+/// says nothing after a letter, which it takes for typing. But in some programs
+/// letters move the caret, such as j and k.
+fn findMoved(
+    self: *Presenter,
+    alloc: Allocator,
+    tmp: Allocator,
+    focus: ?*const osc508.Node,
+) Allocator.Error!void {
+    const node = focus orelse return self.leaveText(alloc);
+    const sel = node.sel orelse return self.leaveText(alloc);
+    if (!hasText(node) or node.protected) return self.leaveText(alloc);
+    const text = try semantic_text.decode(alloc, node.value orelse "");
+    const before = self.text;
+    self.text = .{ .id = node.id, .text = text, .sel = sel };
+    defer if (before) |b| alloc.free(b.text);
+
+    const old = before orelse return;
+    if (old.id != node.id) {
+        self.move = .none;
+        return;
+    }
+    if (std.meta.eql(old.sel, sel) and std.mem.eql(u21, old.text, text)) return;
+    const waiting = self.move;
+    self.move = .none;
+
+    // The first thing that a key does can take a while to get here over a slow
+    // connection. What comes long after that is the program's doing.
+    const limit: i64 = if (self.key.pending) 5000 else 1000;
+    self.key.pending = false;
+    const now = glib.getMonotonicTime();
+    if (!self.key.unknown or now - self.key.time > limit * std.time.us_per_ms) return;
+    // Orca says what is selected by itself.
+    if (self.focused == null or sel.anchor != sel.focus) return;
+
+    // A block cursor stands on the last character of what was selected.
+    const caret = old.sel.focus - @intFromBool(old.sel.focus > old.sel.anchor);
+    const move = try semantic_text.findMove(tmp, old.text, caret, text, sel.focus);
+    // A new line at the bottom looks like scrolling.
+    if (move == .none or (move == .scrolled and self.key.edits)) return;
+
+    // The first move is said at once. When more follow quickly, such as while j
+    // is held down, only the last one is, once the caret rests. Or a screen
+    // reader would go on with all the lines in between, long after the key was
+    // let go.
+    const quick = waiting != .none or now < self.moved_at + 250 * std.time.us_per_ms;
+    self.move_due = if (quick) now + 150 * std.time.us_per_ms else now;
+    self.moved_at = now;
+    self.move = if (@backingInt(waiting) > @backingInt(move)) waiting else move;
+}
+
+fn leaveText(self: *Presenter, alloc: Allocator) void {
+    self.clearText(alloc);
+    self.move = .none;
+}
+
+/// Says the character, word or line that the caret moved to.
+fn presentMove(self: *Presenter, tmp: Allocator, surface: *Surface) Allocator.Error!void {
+    if (self.move == .none) return;
+    const node = self.focused orelse {
+        self.move = .none;
+        return;
+    };
+    if (glib.getMonotonicTime() < self.move_due) return self.refreshAt(surface, self.move_due);
+    const move = self.move;
+    self.move = .none;
+
+    const p = node.private();
+    const span = try semantic_text.around(tmp, p.text, p.caret, switch (move) {
+        .character => .character,
+        .word => .word,
+        else => .line,
+    }, p.has_caret);
+    const text = p.text[unicode.utf8.cpToByte(p.text, span.start)..unicode.utf8.cpToByte(p.text, span.end)];
+    self.announce(tmp, surface, if (!semantic_text.isBlank(text))
+        text
+    else if (move == .character and eql(text, " "))
+        std.mem.span(i18n._("space"))
+    else
+        std.mem.span(i18n._("blank")), false);
+}
+
+//---------------------------------------------------------------
 // Announcements
 
 /// Says what's new in live regions. `moved` is whether the focus moved in the
@@ -523,10 +844,10 @@ fn announceLive(
     by_id: *const Nodes,
     shown: *const Ids,
 ) Allocator.Error!void {
-    var next: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var next: std.AutoHashMapUnmanaged(u32, LiveText) = .empty;
     errdefer {
         var it = next.valueIterator();
-        while (it.next()) |text| alloc.free(text.*);
+        while (it.next()) |new| alloc.free(new.text);
         next.deinit(alloc);
     }
     for (s.tree.nodes) |*node| {
@@ -536,13 +857,18 @@ fn announceLive(
         try liveTextOf(tmp, &buf, node, by_id, shown);
         const text = buf.items;
         const old = self.live.get(node.id);
-        const news = isNews(old, text, first);
-        const held = news and live != .assertive and glib.getMonotonicTime() < self.quiet_until;
-        if (held) self.refreshAt(surface, self.quiet_until);
+        const news = isNews(if (old) |o| o.text else null, text, first);
+        // No more than a few times a second (§12.7), and then the latest.
+        const now = glib.getMonotonicTime();
+        var time = if (old) |o| o.time else never;
+        const due = @max(time + 500 * std.time.us_per_ms, self.quiet_until);
+        const held = news and live != .assertive and now < due;
+        if (held) self.refreshAt(surface, due);
+        if (news and !held) time = now;
         // What's held back is still news the next time.
-        if (if (held) old else text) |said| {
+        if (if (held) (if (old) |o| o.text else null) else text) |said| {
             try next.ensureUnusedCapacity(alloc, 1);
-            next.putAssumeCapacity(node.id, try alloc.dupe(u8, said));
+            next.putAssumeCapacity(node.id, .{ .text = try alloc.dupe(u8, said), .time = time });
         }
         // Orca takes an urgent announcement ahead of the focus, which has to
         // come first (§7.4), and one that isn't in the order it's sent.
@@ -781,6 +1107,19 @@ fn isTextField(node: *const osc508.Node) bool {
         (eql(r, "combobox") and (node.value != null or node.sel != null) and !node.readonly);
 }
 
+/// Whether the value is text that one can move through.
+fn hasText(node: *const osc508.Node) bool {
+    return isTextField(node) or eql(node.role, "document") or eql(node.role, "code") or eql(node.role, "log");
+}
+
+/// Whether the label is part of the text, see `platformText`.
+fn labelIsText(node: *const osc508.Node) bool {
+    return switch (platformRole(node)) {
+        .paragraph, .row_header => true,
+        else => false,
+    };
+}
+
 fn isFocusable(node: *const osc508.Node) bool {
     if (node.disabled) return false;
     if (node.actions.len > 0 or isTextField(node)) return true;
@@ -890,8 +1229,32 @@ fn platformLabel(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes
     return null;
 }
 
+/// The same, with the program's own name (§11.1) around everything, so that it
+/// can't pass itself off as something else.
+fn fullLabel(
+    alloc: Allocator,
+    tree: *const osc508.Tree.Snapshot,
+    node: *const osc508.Node,
+    by_id: *const Nodes,
+) Allocator.Error!?[]const u8 {
+    const label = try platformLabel(alloc, node, by_id);
+    if (node.id != tree.root or tree.name.len == 0) return label;
+    const own = label orelse "";
+    if (own.len == 0 or eql(own, tree.name)) return tree.name;
+    return try std.mem.concat(alloc, u8, &.{ tree.name, ", ", own });
+}
+
+/// The description, after the value if there's no other place for that. AT-SPI
+/// has none for one that's neither a number nor text that one can move through,
+/// such as the choice in a closed select.
 fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error!?[]const u8 {
-    return node.description orelse try namesOf(alloc, node.described_by, by_id);
+    const own = node.description orelse try namesOf(alloc, node.described_by, by_id);
+    const value = node.value orelse return own;
+    if (value.len == 0 or node.num != null or node.protected or hasText(node) or labelIsText(node)) return own;
+    if (try platformLabel(alloc, node, by_id)) |label| if (eql(label, value)) return own;
+    const text = own orelse "";
+    if (text.len == 0) return value;
+    return try std.mem.concat(alloc, u8, &.{ value, ", ", text });
 }
 
 /// GTK has no way to tell AT-SPI which headers a table cell has, so those that
@@ -924,10 +1287,9 @@ fn namesOf(alloc: Allocator, ids: []const u32, by_id: *const Nodes) Allocator.Er
 /// text. So the label of either goes in its text.
 fn platformText(alloc: Allocator, node: *const osc508.Node) Allocator.Error![]const u8 {
     const value = if (node.protected) "" else node.value orelse "";
-    switch (platformRole(node)) {
-        .paragraph, .row_header => {},
-        else => return value,
-    }
+    if (hasText(node)) return value;
+    // The value of a button isn't text that one can move through.
+    if (!labelIsText(node)) return "";
     const label = node.label orelse "";
     if (label.len == 0) return value;
     if (value.len == 0) return label;
@@ -1004,6 +1366,7 @@ pub const SemanticNode = extern struct {
         text: [:0]const u8 = "",
         caret: c_uint = 0,
         sel: ?[2]c_uint = null,
+        has_caret: bool = false,
         /// Where the value starts in the text. The label comes before it.
         value_start: c_uint = 0,
         /// What the text becomes once the program does what it's asked.
@@ -1078,13 +1441,14 @@ pub const SemanticNode = extern struct {
 
     fn update(
         self: *Self,
+        tmp: Allocator,
         node: *const osc508.Node,
         label: ?[]const u8,
         description: ?[]const u8,
         text: []const u8,
         size: ?u32,
         accepts: osc508.Accepts,
-    ) void {
+    ) Allocator.Error!void {
         const alloc = Application.default().allocator();
         const acc = self.as(gtk.Accessible);
         const p = self.private();
@@ -1144,25 +1508,37 @@ pub const SemanticNode = extern struct {
         setIntRelation(acc, .col_index, node.col);
 
         // Text.
-        const text_changed = !std.mem.eql(u8, text, p.text);
-        if (text_changed) {
-            if (alloc.dupeSentinel(u8, text, 0)) |owned| {
-                if (p.text.len > 0) alloc.free(p.text);
-                p.text = owned;
-            } else |_| {}
-        }
-        const count: c_uint = @intCast(unicode.utf8.cpCount(p.text));
+        const count: c_uint = @intCast(unicode.utf8.cpCount(text));
         // The value, which `sel` counts in, comes last in the text.
-        const start = count -| @as(c_uint, @intCast(unicode.utf8.cpCount(node.value orelse "")));
+        const value = if (hasText(node) or labelIsText(node)) node.value orelse "" else "";
+        const start = count -| @as(c_uint, @intCast(unicode.utf8.cpCount(value)));
         const sel: ?[2]c_uint = if (node.sel) |s| .{ @min(start +| s.anchor, count), @min(start +| s.focus, count) } else null;
         const caret = if (sel) |s| s[1] else count;
+        const has_caret = isTextField(node) or sel != null;
+        const at = self.as(gtk.AccessibleText);
+        // Only what changed, because Orca reads out all that it's told was
+        // deleted by Backspace or added by Enter.
+        var edit: semantic_text.Edit = .{};
+        if (!std.mem.eql(u8, text, p.text)) {
+            const owned = try alloc.dupeSentinel(u8, text, 0);
+            errdefer alloc.free(owned);
+            if (has_caret) edit = semantic_text.findEdit(
+                try semantic_text.decode(tmp, p.text),
+                try semantic_text.decode(tmp, text),
+                caret,
+            );
+            // GTK reads the text that goes while it's still there.
+            if (edit.removed > 0) at.updateContents(.remove, @intCast(edit.start), @intCast(edit.start + edit.removed));
+            if (p.text.len > 0) alloc.free(p.text);
+            p.text = owned;
+        }
         const caret_changed = caret != p.caret;
         p.caret = caret;
         p.value_start = start;
         p.sel = sel;
-        if (isTextField(node)) {
-            const at = self.as(gtk.AccessibleText);
-            if (text_changed) at.updateContents(.insert, 0, count);
+        p.has_caret = has_caret;
+        if (has_caret) {
+            if (edit.inserted > 0) at.updateContents(.insert, @intCast(edit.start), @intCast(edit.start + edit.inserted));
             if (caret_changed) at.updateCaretPosition();
         }
     }
@@ -1359,7 +1735,7 @@ pub const SemanticNode = extern struct {
     }
 
     //-----------------------------------------------------------
-    // GtkAccessibleText, for the text of text fields
+    // GtkAccessibleText
 
     fn initAccessibleText(iface: *gtk.AccessibleTextInterface) callconv(.c) void {
         iface.f_get_contents = &getContents;
@@ -1424,8 +1800,7 @@ pub const SemanticNode = extern struct {
         return bytes(p.text[a..b]);
     }
 
-    /// Fields hold a line or a few, so every granularity gives the
-    /// whole text, which is what Orca reads for a field anyway.
+    /// A screen reader asks for the line or word that the caret has moved to.
     fn getContentsAt(
         at: *gtk.AccessibleText,
         offset: c_uint,
@@ -1438,16 +1813,16 @@ pub const SemanticNode = extern struct {
             out_end.* = 0;
             return bytes("");
         };
-        const count: c_uint = @intCast(unicode.utf8.cpCount(p.text));
-        if (granularity == .character) {
-            const o = @min(offset, count);
-            out_start.* = o;
-            out_end.* = @min(o + 1, count);
-            return bytes(p.text[unicode.utf8.cpToByte(p.text, o)..unicode.utf8.cpToByte(p.text, out_end.*)]);
-        }
-        out_start.* = 0;
-        out_end.* = count;
-        return bytes(p.text);
+        const span = semantic_text.around(
+            Application.default().allocator(),
+            p.text,
+            offset,
+            granularity,
+            p.has_caret,
+        ) catch semantic_text.Span{ .start = 0, .end = 0 };
+        out_start.* = @intCast(span.start);
+        out_end.* = @intCast(span.end);
+        return bytes(p.text[unicode.utf8.cpToByte(p.text, span.start)..unicode.utf8.cpToByte(p.text, span.end)]);
     }
 
     fn getCaretPosition(at: *gtk.AccessibleText) callconv(.c) c_uint {
@@ -2139,6 +2514,16 @@ fn setIntRelation(acc: *gtk.Accessible, rel: gtk.AccessibleRelation, v: ?u32) vo
     acc.updateRelationValue(1, &rels, @ptrCast(&value));
 }
 
+fn setNodesRelation(acc: *gtk.Accessible, rel: gtk.AccessibleRelation, nodes: []*gtk.Accessible) void {
+    if (nodes.len == 0) return acc.resetRelation(rel);
+    var value = std.mem.zeroes(gobject.Value);
+    _ = value.init(gtk.AccessibleList.getGObjectType());
+    defer value.unset();
+    value.takeBoxed(gtk.AccessibleList.newFromArray(nodes.ptr, nodes.len));
+    var rels = [_]gtk.AccessibleRelation{rel};
+    acc.updateRelationValue(1, &rels, @ptrCast(&value));
+}
+
 //---------------------------------------------------------------
 // Tests
 
@@ -2345,6 +2730,41 @@ test "the text of a row header has its label" {
     try testing.expectEqualStrings("", try platformText(alloc, &cell));
     const column: osc508.Node = .{ .id = 3, .role = "columnheader", .label = "City" };
     try testing.expectEqualStrings("", try platformText(alloc, &column));
+}
+
+test "a value that has no other place is in the description" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const none: Nodes = .empty;
+    const cases = [_]struct { osc508.Node, ?[]const u8 }{
+        .{ .{ .id = 1, .role = "button", .label = "Size", .value = "M" }, "M" },
+        .{ .{ .id = 1, .role = "combobox", .label = "Size", .value = "M", .readonly = true, .description = "Fits" }, "M, Fits" },
+        .{ .{ .id = 1, .role = "option", .value = "M" }, null },
+        .{ .{ .id = 1, .role = "textbox", .label = "Name", .value = "Ada" }, null },
+        .{ .{ .id = 1, .role = "document", .label = "Notes", .value = "Hello", .description = "Short" }, "Short" },
+        .{ .{ .id = 1, .role = "paragraph", .label = "1", .value = "Intro" }, null },
+        .{ .{ .id = 1, .role = "slider", .label = "Volume", .num = 3, .value = "Low" }, null },
+        .{ .{ .id = 1, .role = "button", .label = "Key", .value = "hunter2", .protected = true }, null },
+    };
+    for (&cases) |*case| {
+        const description = try platformDescription(alloc, &case[0], &none);
+        try testing.expectEqual(case[1] == null, description == null);
+        if (case[1]) |d| try testing.expectEqualStrings(d, description.?);
+    }
+    try testing.expectEqualStrings("", try platformText(alloc, &cases[0][0]));
+}
+
+test "the root has the name of the program" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const none: Nodes = .empty;
+    const s = testSnapshot(&.{}, 1, null);
+    try testing.expectEqualStrings("t", (try fullLabel(alloc, &s.tree, &.{ .id = 1, .role = "group" }, &none)).?);
+    try testing.expectEqualStrings("t", (try fullLabel(alloc, &s.tree, &.{ .id = 1, .role = "group", .label = "t" }, &none)).?);
+    try testing.expectEqualStrings("t, Sign up", (try fullLabel(alloc, &s.tree, &.{ .id = 1, .role = "group", .label = "Sign up" }, &none)).?);
+    try testing.expectEqualStrings("Sign up", (try fullLabel(alloc, &s.tree, &.{ .id = 2, .role = "group", .label = "Sign up" }, &none)).?);
 }
 
 test "there's a limit to the text from other nodes" {

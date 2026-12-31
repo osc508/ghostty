@@ -1356,6 +1356,7 @@ pub const Surface = extern struct {
         const event = ec_key.as(gtk.EventController).getCurrentEvent() orelse return false;
         const key_event = gobject.ext.cast(gdk.KeyEvent, event) orelse return false;
         const priv = self.private();
+        if (action != .release) priv.semantic_tree.keyPressed(keyval, gtk_mods);
 
         // The block below is all related to input method handling. See the function
         // comment for some high level details and then the comments within
@@ -3461,7 +3462,7 @@ pub const Surface = extern struct {
             // If we're not in a key event then this commit is from
             // some other source (i.e. on-screen keyboard, tablet, etc.)
             // and we want to commit the text to the core surface.
-            .false => {},
+            .false => priv.semantic_tree.keyPressed(0, .{}),
 
             // If we're in a composing state and in a key event then this
             // key event is resulting in a commit of multiple keypresses
