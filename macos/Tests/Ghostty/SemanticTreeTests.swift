@@ -20,6 +20,8 @@ struct SemanticTreeTests {
         /// Those that cut off what's being said.
         var interrupted: [String] = []
         var isFocused = true
+        /// Moves on by itself, so that nothing here depends on how fast tests run.
+        var time = 100.0
 
         func json() -> Data? {
             tree.map {
@@ -50,6 +52,7 @@ struct SemanticTreeTests {
             isFocused: { program.isFocused }
         ))
         presenter.later = { $1() }
+        presenter.now = { program.time }
         presenter.post = { element, notification, info in
             if let text = info?[.announcement] as? String {
                 program.announced.append(text)
@@ -88,7 +91,29 @@ struct SemanticTreeTests {
         program.tree = String(decoding: try JSONSerialization.data(withJSONObject: tree), as: UTF8.self)
         program.posted = []
         program.announced = []
+        program.time += 10
         presenter.refresh()
+    }
+
+    /// Stops the clock except in the function that this returns, which lets time
+    /// pass and gives what was announced meanwhile.
+    func keepTime() -> (Double) -> [String] {
+        final class Clock { var time = 100.0, waiting: [(at: Double, run: () -> Void)] = [] }
+        let clock = Clock(), program = program
+        presenter.now = { clock.time }
+        presenter.later = { clock.waiting.append((clock.time + $0, $1)) }
+        return { seconds in
+            program.announced = []
+            program.interrupted = []
+            let end = clock.time + seconds
+            while let next = clock.waiting.indices.filter({ clock.waiting[$0].at <= end }).min(by: { clock.waiting[$0].at < clock.waiting[$1].at }) {
+                let timer = clock.waiting.remove(at: next)
+                clock.time = timer.at
+                timer.run()
+            }
+            clock.time = end
+            return program.announced
+        }
     }
 
     func element(_ id: UInt32) throws -> SemanticTreeElement {
@@ -298,7 +323,9 @@ struct SemanticTreeTests {
         try show(nodes("Nearly done", "50%"))
         #expect(program.announced == ["Nearly done"])
         try show(nodes("Done", "100%"))
-        #expect(program.announced == ["Done", "100%"])
+        #expect(program.announced == ["Done, 100%"])
+        // One of them is urgent.
+        #expect(program.interrupted.last == "Done, 100%")
     }
 
     /// As browsers say it.
@@ -524,12 +551,163 @@ struct SemanticTreeTests {
         }
         try show("Not connected")
         try show("Not connected: 2 to fix", server: "Enter a server", password: "Enter a password")
-        #expect(program.announced == ["\(SemanticWords.invalid), Not connected: 2 to fix"])
+        #expect(program.announced == ["\(SemanticWords.invalid), Enter a server, Not connected: 2 to fix"])
         #expect(program.interrupted == [])
         for id: UInt32 in [2, 3] { #expect(try posted(.invalidStatusChanged, on: element(id))) }
         // A second error elsewhere isn't about the field that the user is in.
         try show("Not connected: 1 to fix", password: "Enter a password")
         #expect(program.announced == ["Not connected: 1 to fix"])
+    }
+
+    /// VoiceOver only says the last of several at once.
+    @Test func whatComesAtOnceIsOneAnnouncement() throws {
+        let wait = keepTime()
+        func show(_ count: String, _ state: String = "Ready", asks: [(String, Bool)] = [], checked: Bool = false, focus: Int = 2, role: String = "status") throws {
+            program.announcements = String(decoding: try JSONSerialization.data(withJSONObject: asks.map { ["text": $0.0, "assertive": $0.1] as [String: Any] }), as: UTF8.self)
+            try self.show([node(1, "group", ["children": [2, 3, 4, 5]]), node(2, "checkbox", ["label": "Basil", "checked": checked]),
+                           node(3, "status", ["label": count]), node(4, role, ["label": state]), node(5, "button", ["label": "Other"])], focus: focus)
+            program.announcements = nil
+        }
+        // What a program says as it starts comes after what has the focus.
+        try show("0 packed", asks: [("Welcome", false)])
+        #expect(program.announced == [])
+        #expect(wait(5) == ["Welcome"])
+        try show("1 packed", "Saved", asks: [("Synced", false), ("Shared", false)])
+        #expect(program.announced == ["1 packed, Saved, Synced, Shared"] && program.interrupted == [])
+        _ = wait(5)
+        // It's urgent if any of it is, and the same words are said once.
+        try show("2 packed", "Lost", asks: [("Lost", false)], role: "alert")
+        #expect(program.interrupted == ["2 packed, Lost"] && program.announced == program.interrupted)
+        _ = wait(5)
+        try show("2 packed", "Found", asks: [("Hurry", true)])
+        #expect(program.interrupted == ["Found, Hurry"])
+        _ = wait(5)
+        // All of it waits for "checked", and for an element that gets the focus.
+        try show("3 packed", "Full", asks: [("Synced", false)], checked: true)
+        #expect(program.announced == [])
+        #expect(wait(5) == ["3 packed, Full, Synced"])
+        try show("4 packed", "Full", asks: [("Hurry", true)], checked: true, focus: 5)
+        #expect(program.announced == [])
+        #expect(wait(0.1) == [])
+        #expect(wait(5) == ["4 packed, Hurry"] && program.interrupted == [])
+        // One that comes right after another waits until VoiceOver has begun on that.
+        try show("5 packed", "Full", checked: true, focus: 5)
+        #expect(program.announced == ["5 packed"])
+        #expect(wait(0.05) == [])
+        try show("5 packed", "Full", asks: [("Synced", false)], checked: true, focus: 5)
+        #expect(program.announced == [])
+        #expect(wait(5) == ["Synced"])
+    }
+
+    /// §12.7. The latest text is always said.
+    @Test func liveRegionsThatChangeAllTheTimeAreLimited() throws {
+        let wait = keepTime()
+        func show(_ percent: Int, _ state: String = "Copying") throws -> [String] {
+            try self.show([node(1, "group", ["children": [2, 3, 4]]), node(2, "button", ["label": "Stop"]),
+                           node(3, "status", ["label": "\(percent)%"]), node(4, "status", ["label": state])], focus: 2)
+            return program.announced
+        }
+        _ = try show(0)
+        _ = wait(5)
+        var said: [String] = []
+        for percent in 1...60 { said += try show(percent, percent < 58 ? "Copying" : "Nearly done") + wait(0.05) }
+        // Three seconds.
+        #expect((9...13).contains(said.count))
+        said += wait(5)
+        #expect(said.last?.contains("60%") == true && said.contains { $0.contains("Nearly done") })
+        #expect(Set(said).count == said.count)
+        // It isn't slow after that.
+        #expect(try show(61, "Nearly done") == ["61%"])
+    }
+
+    /// VoiceOver would drop the item that the user gets to for a count that's
+    /// announced right away.
+    @Test func aCountComesWithTheItem() throws {
+        let wait = keepTime()
+        var keyAt = 0.0
+        let now = presenter.now
+        presenter.sinceKey = { now() - keyAt }
+        func show(_ value: String, _ items: [Int], active: Int, key: Bool = true) throws {
+            if key { keyAt = now() }
+            try self.show([node(1, "group", ["children": [2, 3, 4]]),
+                           node(2, "searchbox", ["label": "Search", "value": value, "controls": [3], "active": active]),
+                           node(3, "listbox", ["children": items]), node(4, "status", ["label": "\(active) of \(items.count)"])]
+                + items.map { node($0, "option", ["label": "item \($0)"]) }, focus: 2)
+        }
+        try show("", [10, 11, 12], active: 10)
+        #expect(wait(5) == ["item 10"])
+        // Typing: once the user pauses.
+        try show("s", [11, 12], active: 11)
+        #expect(wait(0.1) == [] )
+        try show("sk", [12], active: 12)
+        #expect(program.announced == [] && wait(0.2) == [])
+        #expect(wait(5) == ["item 12, 12 of 1"])
+        // It's still the same item, and the count has changed.
+        try show("s", [12, 13], active: 12)
+        #expect(program.announced + wait(5) == ["12 of 2"])
+        // The arrow keys: VoiceOver says the item itself.
+        try show("s", [12, 13], active: 13)
+        #expect(program.announced == [] && wait(0.1) == [])
+        #expect(wait(5) == ["13 of 2"])
+    }
+
+    /// What's wrong is in the description, which can come from another node.
+    @Test func theMessageComesWithTheError() throws {
+        let invalid = SemanticWords.invalid
+        func show(_ message: String?, by other: Bool = false, label: String = "Port", alert: String = "", hint: String? = nil) throws -> [String] {
+            var field: [String: Any] = ["label": label, "invalid": message != nil]
+            if other { field["described_by"] = [3] } else { field["description"] = message ?? hint }
+            try self.show([node(1, "group", ["children": [2, 3, 4]]), node(2, "textbox", field), node(3, "text", ["label": message ?? hint ?? ""]),
+                           node(4, "alert", ["label": alert])], focus: 2)
+            return program.announced
+        }
+        for other in [false, true] {
+            _ = try show(nil, by: other)
+            #expect(try show("Not a number", by: other) == ["\(invalid), Not a number"])
+            #expect(try show("Not a number", by: other) == [])
+            // The user tried again, and it's something else.
+            #expect(try show("Too high", by: other) == ["Too high"])
+            #expect(try show(nil, by: other) == [])
+            // An alert says it as well.
+            #expect(try show("Too low", by: other, alert: "Port: Too low") == ["\(invalid), Port: Too low"])
+            #expect(try show(nil, by: other) == [])
+        }
+        // A hint isn't what's wrong.
+        #expect(try show(nil, hint: "A number") == [])
+        #expect(try show("A number") == [invalid])
+    }
+
+    @Test func aNewNameComesWithADescriptionFromOthers() throws {
+        let wait = keepTime()
+        func show(_ name: String, _ hint: String) throws {
+            try self.show([node(1, "group", ["children": [2, 3]]), node(2, "button", ["label": name, "described_by": [3]]), node(3, "text", ["label": hint])], focus: 2)
+        }
+        try show("Play", "Paused at 1:20")
+        _ = wait(10)
+        try show("Pause", "Side B")
+        #expect(wait(10) == ["Pause, Side B"])
+    }
+
+    /// The platform's value is the state or the level of these.
+    @Test func aValueBesideAStateIsInTheContent() throws {
+        for (role, fields) in [("checkbox", ["checked": true]), ("button", ["pressed": false]), ("tab", ["selected": true]), ("heading", ["level": 2]),
+                               ("option", ["checked": false])] as [(String, [String: Any])] {
+            func content(_ more: [String: Any]) throws -> [String] {
+                try show([node(1, role, ["label": "Wrap"].merging(fields) { $1 }.merging(more) { $1 })])
+                return try element(1).accessibilityCustomContent.map(\.value)
+            }
+            #expect(try content(["value": "80 columns", "description": "For text"]) == ["80 columns", "For text"])
+            #expect(try content(["value": "Wrap"]) == [])
+            #expect(try content(["value": "80 columns", "protected": true]) == [])
+        }
+        // The platform says these itself.
+        for role in ["textbox", "text", "button", "heading"] {
+            try show([node(1, role, ["label": "Wrap", "value": "80 columns"])])
+            #expect(try element(1).accessibilityCustomContent.isEmpty)
+        }
+        // VoiceOver reads neither the value nor the content of a menu item.
+        try show([node(1, "menu", ["children": [2]]), node(2, "menuitemcheckbox", ["label": "Wrap", "value": "80", "description": "For text", "checked": true])])
+        #expect(try element(2).accessibilityLabel() == "Wrap, 80, For text")
     }
 
     @Test func panelsAreIntroducedWhenTheFocusMovesIn() throws {
@@ -1683,6 +1861,39 @@ struct SemanticTreeTests {
         #expect(try output("cpu 10%\nmem 40%\n^", "cpu 12%\nmem 41%\n^") == nil)
         // The cursor isn't in there.
         #expect(try output("$ x^\n\n", "$ x\none\ntwo") == nil)
+    }
+
+    @Test func printedLinesWaitForWhatWasJustAnnounced() throws {
+        let wait = keepTime()
+        func draw(_ text: String) throws {
+            program.cells[2] = try cells(text, caret: text.unicodeScalars.count)
+            presenter.cellsChanged()
+        }
+        func show(_ status: String) throws {
+            try self.show([node(1, "group", ["children": [2, 3]]), node(2, "terminal"), node(3, "status", ["value": status])], focus: 2)
+        }
+        program.cells = [2: try cells("$ make", caret: 6)]
+        try show("Ready")
+        _ = wait(1)
+        try draw("$ make\nbuilt\n$ ")
+        #expect(wait(0.15) == [])
+        // The lines are due 0.05 seconds after this, which would cut it off.
+        try show("Finished")
+        #expect(program.announced == ["Finished"])
+        #expect(wait(0.1) == [])
+        #expect(wait(0.1) == ["built"])
+
+        // And the other way around.
+        try draw("$ make\nbuilt\n$ make\nagain\n$ ")
+        #expect(wait(5) == ["again"])
+        try draw("$ make\nbuilt\n$ make\nagain\n$ make\nthird\n$ ")
+        var said: [String] = []
+        for _ in 0..<50 where said.isEmpty { said = wait(0.02) }
+        #expect(said == ["third"])
+        program.announced = []
+        try show("Ready")
+        #expect(program.announced == [])
+        #expect(wait(0.2) == ["Ready"])
     }
 
     @Test func printedLinesAreSaid() throws {

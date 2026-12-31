@@ -250,7 +250,7 @@ extension Ghostty.SemanticTree.Node {
 
     /// The label without the text that may come after it.
     var ownLabel: String? {
-        if isMenuItem, let label, let description { return "\(label), \(description)" }
+        if isMenuItem, let label { return [label, value == label ? nil : value, description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ") }
         return value == nil && readsValue ? nil : label
     }
 
@@ -291,6 +291,13 @@ extension Ghostty.SemanticTree.Node {
 
     var isMenuItem: Bool { platformRole.0 == .menuItem }
 
+    /// The value, where the platform's own value is a state or a level and so
+    /// can't say it.
+    var valueBesideState: String? {
+        guard checked != nil || pressed != nil || role == "tab" || (role == "heading" && level != nil) else { return nil }
+        return protected || value == label ? nil : value
+    }
+
     /// The character that a menu shows beside an item that can be checked. It's
     /// empty beside one that isn't. VoiceOver doesn't read a menu item's value.
     var menuItemMark: String? {
@@ -310,11 +317,10 @@ extension Ghostty.SemanticTree.Node {
         checked == other.checked && pressed == other.pressed && expanded == other.expanded && selected == other.selected
     }
 
-    /// The description and position, for announcements.
-    var help: String? {
-        var parts = [description].compactMap { $0 }
-        if let pos, let size { parts.append("\(pos) of \(size)") }
-        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    /// The position in words, for announcements.
+    var position: String? {
+        guard let pos, let size else { return nil }
+        return "\(pos) of \(size)"
     }
 }
 
@@ -629,6 +635,9 @@ struct SemanticRenames {
         return known[id].map { $0.role == text.role && $0.name != text.name } ?? false
     }
 
+    /// Whether a new name waits for its time.
+    var isWaiting: Bool { due != nil }
+
     mutating func postpone(until time: TimeInterval) {
         due = time
     }
@@ -817,6 +826,21 @@ class SemanticTreePresenter {
     /// VoiceOver has begun on the focused element.
     private var focusMoves = 0
     private var held: [UInt32: String] = [:]
+    /// What else waits to be said: what the focused control did, the message
+    /// about what's wrong with it, and what the program asked for.
+    private var opening: [String] = []
+    private var problem: String?
+    private var requests: [Ghostty.SemanticAnnouncement] = []
+    /// How often it was decided when to say them. Only the latest counts.
+    private var plans = 0
+    /// Whether they go along with the suggestion that waits for a pause.
+    private var joinsSuggestion = false
+    /// VoiceOver is about to say something, which an announcement would cut off,
+    /// or which would cut off the announcement. After a focus move that goes for
+    /// alerts too.
+    private var quiet = (until: -TimeInterval.infinity, holdsAlerts: false)
+    /// When live regions were announced in the last second.
+    private var liveAt: [TimeInterval] = []
 
     init(view: NSView, source: Source) {
         self.view = view
@@ -956,6 +980,16 @@ class SemanticTreePresenter {
     /// The text of the nodes that describe one that has no description of its own.
     func descriptionFromOthers(of node: Ghostty.SemanticTree.Node) -> String? {
         node.description == nil && !node.describedBy.isEmpty ? texts(node.describedBy) : nil
+    }
+
+    private func description(of node: Ghostty.SemanticTree.Node) -> String? {
+        node.description ?? descriptionFromOthers(of: node)
+    }
+
+    /// The description and position, for announcements.
+    private func help(of node: Ghostty.SemanticTree.Node) -> String? {
+        let parts = [description(of: node), node.position].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
     /// What to say about a dialog when the focus moves into it. Browsers have
@@ -1143,6 +1177,13 @@ class SemanticTreePresenter {
 
     private func sayOutput() {
         guard let element = outputElement, element === focused else { return output.drop() }
+        // This would cut off what was announced just before, or be lost to it.
+        guard quiet.until <= now() else {
+            return later(quiet.until - now()) { [weak self, version = output.version] in
+                guard let self, output.version == version else { return }
+                sayOutput()
+            }
+        }
         // What comes after a key takes over from the echo. The rest waits its turn.
         let first = now() - sinceKey() > output.saidAt
         var text = output.take(now: now())
@@ -1156,6 +1197,7 @@ class SemanticTreePresenter {
         }
         func words(_ text: String) -> [Substring] { text.split(whereSeparator: \.isWhitespace) }
         let isAnnounced = announced.contains { now() - $0.at < 2 && words($0.text) == words(text) }
+            || requests.contains { words($0.text) == words(text) }
         guard !text.isEmpty, !isAnnounced else { return }
         let wasHeld = isHeld
         if isHeld {
@@ -1212,6 +1254,8 @@ class SemanticTreePresenter {
         let oldItem = oldFocus.flatMap { activeItem(of: $0.node) }
         let oldNodes = elements.mapValues { $0.node }
         let oldText = liveText()
+        let oldName = oldFocus.map { name(of: $0.node) }
+        let oldDescription = oldFocus.flatMap { description(of: $0.node) }
 
         do {
             snapshot = try source.tree().map(Ghostty.SemanticTree.decode)
@@ -1259,21 +1303,24 @@ class SemanticTreePresenter {
             oldFocus: oldFocus, oldItem: oldItem
         )
         notifyCells()
-        let moved = old != nil && focused !== oldFocus && surfaceIsFocused
-        if moved { hold(from: oldText) }
+        let arrived = focused != nil && focused !== oldFocus && surfaceIsFocused
+        if old != nil, focused !== oldFocus, surfaceIsFocused { focusMoves += 1 }
+        // What was already there when the program appeared isn't news.
+        let changed = old != nil && holdChanges(from: oldText)
+        requests += takeRequests()
         introduce(from: oldWhereabouts)
-        if moved { sayHeldLater() }
-        if let focus = focused, focus === oldFocus, let before = oldNodes[focus.node.id], !focus.node.hasSameState(as: before) { spokeAt = now() }
+        if let focus = focused, focus === oldFocus, let before = oldNodes[focus.node.id] {
+            if !focus.node.hasSameState(as: before) { spokeAt = now() }
+            // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
+            opening += [openingWord(for: focus.node, before: before)].compactMap { $0 } + SemanticWords.problems(of: focus.node, since: before)
+            // What's wrong is in the description. It comes with a new name anyway.
+            let description = description(of: focus.node)
+            if focus.node.invalid, description != oldDescription, name(of: focus.node) == oldName { problem = description }
+        }
         announceRenames()
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
-        let opening = focused.flatMap { focus -> String? in
-            guard focus === oldFocus, let before = oldNodes[focus.node.id] else { return nil }
-            // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
-            let words = [openingWord(for: focus.node, before: before)].compactMap { $0 } + SemanticWords.problems(of: focus.node, since: before)
-            return words.isEmpty ? nil : words.joined(separator: ", ")
-        }
-        announceChanges(from: old == nil ? nil : oldText, moved: moved, ticked: ticked, opening: opening)
-        announceRequests()
+        let item = focused.flatMap { activeItem(of: $0.node) }
+        planNews(changed: changed, arrived: arrived, ticked: ticked, newItem: item !== oldItem ? item : nil)
     }
 
     private struct CellPlace {
@@ -1460,13 +1507,13 @@ class SemanticTreePresenter {
         later(0.15) { [weak self, weak focus, focusMoves] in
             guard let self else { return }
             var parts = [said?()]
-            if repeats, let focus, focused === focus { parts = [text(of: focus.node), focus.node.help] + parts }
+            if repeats, let focus, focused === focus { parts = [text(of: focus.node), help(of: focus.node)] + parts }
             if opens, let focus, focused === focus, let item = activeItem(of: focus.node) {
-                parts += [text(of: item.node), item.node.help]
+                parts += [text(of: item.node), help(of: item.node)]
                 if let text = textsAtUser()[item.node.id] { renames.saying(item.node.id, text, now: now()) }
             }
-            if self.focusMoves == focusMoves { parts += takeHeld() }
-            let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            if self.focusMoves == focusMoves { parts += takeNews() }
+            let text = Self.joined(parts.compactMap { $0 })
             // VoiceOver starts on its hint for the item, which would come first.
             if !text.isEmpty { announce(text, assertive: repeats) }
         }
@@ -1515,7 +1562,7 @@ class SemanticTreePresenter {
             texts[node.id] = .init(
                 role: node.role, name: name(of: node),
                 value: node.isTextGroup || node.isTextField || node.role == "terminal" || node.protected || node.num != nil ? nil : node.value,
-                description: node.description, help: node.help)
+                description: description(of: node), help: help(of: node))
         }
         return texts
     }
@@ -1559,7 +1606,16 @@ class SemanticTreePresenter {
             waitsForPause = false
         }
         let interrupts = renameInterrupts()
-        for text in renames.say(texts, now: time) { announce(text, assertive: interrupts) }
+        var parts = renames.say(texts, now: time)
+        // VoiceOver only says the last of two, so what waits goes into the same
+        // one, unless it has yet to begin on another element.
+        let joins = joinsSuggestion && !renames.isWaiting
+        if joins || !parts.isEmpty, !quiet.holdsAlerts || time >= quiet.until {
+            joinsSuggestion = false
+            parts += takeNews()
+        }
+        let text = Self.joined(parts)
+        if !text.isEmpty { announce(text, assertive: interrupts) }
         if let said { renames.saying(said.id, said.text, now: time) }
     }
 
@@ -1591,64 +1647,99 @@ class SemanticTreePresenter {
             .joined(separator: ", ")
     }
 
+    /// Keep what live regions say that's new until there's a good moment for it.
+    /// Returns whether there is any.
+    private func holdChanges(from old: [UInt32: String]) -> Bool {
+        let new = liveText().filter { !$0.value.isEmpty && old[$0.key] != $0.value }
+        held.merge(new) { $1 }
+        return !new.isEmpty
+    }
+
+    /// How many announcements of live regions there can be in a second. The rest
+    /// are put together (§12.7).
+    static let liveLimit = 4
+
+    /// Decide when to say what waits. Of two announcements at once, VoiceOver only
+    /// says the last, so all of it always goes into one.
+    ///
     /// Choosing something in a menu closes it, so the focus moves in the same
     /// update as a status or an alert says what happened. VoiceOver would cut that
-    /// off to say what has the focus now, so it waits until VoiceOver has begun on that. If
-    /// the focus moves on before then, it waits again. It goes into one
-    /// announcement with the name of the place that the focus is in now, as
-    /// VoiceOver only says the last of two.
-    private func hold(from old: [UInt32: String]) {
-        focusMoves += 1
-        for (id, text) in liveText() where !text.isEmpty && old[id] != text {
-            held[id] = text
+    /// off to say what has the focus now, so it waits until VoiceOver has begun on
+    /// that. If the focus moves on before then, it waits again. `introduce` takes it
+    /// along if it has something to say about the place that the focus is in now.
+    ///
+    /// Ticking an item often changes a count too, and a filter list has a new
+    /// first result and a new count at once. If the count is announced right away,
+    /// VoiceOver doesn't say "checked", or the result.
+    private func planNews(changed: Bool, arrived: Bool, ticked: Bool, newItem: SemanticTreeElement?) {
+        // Only the surface in use gets to speak, and it's old news later on.
+        guard surfaceIsFocused else {
+            plans += 1
+            (held, requests, opening, problem) = ([:], [], [], nil)
+            return
+        }
+        let time = now()
+        let isTyping = waitsForPause && renames.isWaiting
+        // What a live region says is announced anyway.
+        let hasNewItem = newItem.map { !isLive($0) } ?? false
+        if arrived {
+            quiet = (time + SemanticRenames.delay, true)
+        } else if isTyping {
+            quiet.until = max(quiet.until, time + SemanticRenames.pause + 0.05)
+        } else if ticked || hasNewItem {
+            quiet.until = max(quiet.until, time + SemanticRenames.delay)
+        }
+        guard !held.isEmpty || !requests.isEmpty || !opening.isEmpty || problem != nil,
+              arrived || isTyping || changed || !requests.isEmpty || !opening.isEmpty || problem != nil
+        else { return }
+
+        var due = time
+        let isQuiet = quiet.until > time && (quiet.holdsAlerts || !isUrgent)
+        if isQuiet { due = quiet.until }
+        // Only when nothing else has to be said, as that comes with it otherwise.
+        liveAt.removeAll { time - $0 >= 1 }
+        if requests.isEmpty, opening.isEmpty, problem == nil, liveAt.count >= Self.liveLimit {
+            due = max(due, liveAt[liveAt.count - Self.liveLimit] + 1)
+        }
+        plans += 1
+        let cutsOff = !(isQuiet && quiet.holdsAlerts)
+        guard due > time else { return sayNews(cutsOff: cutsOff) }
+        later(due - time) { [weak self, plans] in
+            guard let self, self.plans == plans else { return }
+            // The suggestion takes it along.
+            if waitsForPause, renames.isWaiting { joinsSuggestion = true } else { sayNews(cutsOff: cutsOff) }
         }
     }
 
-    /// Goes after `introduce`, which takes what's held along if it has something to say.
-    private func sayHeldLater() {
-        guard !held.isEmpty else { return }
-        later(0.15) { [weak self, focusMoves] in
-            guard let self, self.focusMoves == focusMoves else { return }
-            let text = takeHeld().joined(separator: ", ")
-            if !text.isEmpty { announce(text, assertive: false) }
-        }
+    /// `cutsOff` is whether something urgent may cut off what VoiceOver is saying.
+    private func sayNews(cutsOff: Bool) {
+        let assertive = cutsOff && isUrgent
+        let text = Self.joined(takeNews())
+        if !text.isEmpty { announce(text, assertive: assertive) }
     }
 
-    /// What's held and still true. Each is only said once.
-    private func takeHeld() -> [String] {
+    /// Whether an alert or an assertive announcement waits.
+    private var isUrgent: Bool {
+        requests.contains(where: \.assertive) || held.keys.contains { elements[$0]?.node.liveness == .assertive }
+    }
+
+    /// Everything that waits and is still true. Each is only said once.
+    private func takeNews() -> [String] {
         let live = liveText()
-        defer { held = [:] }
-        return held.sorted { $0.key < $1.key }.filter { live[$0.key] == $0.value }.map(\.value)
+        let changes = held.sorted { $0.key < $1.key }.filter { live[$0.key] == $0.value }.map(\.value)
+        if !changes.isEmpty { liveAt.append(now()) }
+        let messages = changes + requests.map(\.text)
+        announced += messages.map { ($0, now()) }
+        // An alert often says what's wrong as well.
+        let wrong = problem.flatMap { problem in messages.contains { $0.contains(problem) } ? nil : problem }
+        defer { (held, requests, opening, problem) = ([:], [], [], nil) }
+        return opening + [wrong].compactMap { $0 } + messages
     }
 
-    /// Announce live regions that say something new. What was already there
-    /// when the program appeared isn't news, and what changed as the focus moved
-    /// is held. `ticked` is whether the focused element was checked or unchecked.
-    private func announceChanges(from old: [UInt32: String]?, moved: Bool, ticked: Bool, opening: String?) {
-        // Of two announcements at once, VoiceOver only says the last. So what the
-        // focused control did goes into the same one as what the program says.
-        var opening = opening
-        defer { if let opening { announce(opening, assertive: false) } }
-        guard let old, !moved else { return }
-        for (id, text) in liveText().sorted(by: { $0.key < $1.key }) where !text.isEmpty && old[id] != text {
-            let assertive = elements[id]?.node.liveness == .assertive
-            held[id] = nil
-            if let word = opening {
-                opening = nil
-                announce("\(word), \(text)", assertive: assertive)
-                continue
-            }
-            guard ticked, !assertive else {
-                announce(text, assertive: assertive)
-                continue
-            }
-            // Ticking an item often changes a count too. If the count is
-            // announced right away, VoiceOver doesn't say "checked".
-            later(0.15) { [weak self] in
-                guard let self, liveText()[id] == text else { return }
-                announce(text, assertive: false)
-            }
-        }
+    /// One announcement from several, without saying the same thing twice.
+    private static func joined(_ parts: [String]) -> String {
+        var seen: Set<String> = []
+        return parts.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ", ")
     }
 
     /// VoiceOver says by itself that a row opens or closes, but nothing for a
@@ -1660,13 +1751,8 @@ class SemanticTreePresenter {
         return SemanticWords.state(expanded ? "expanded" : "collapsed")
     }
 
-    private func announceRequests() {
-        guard let data = source.announcements(),
-              let announcements = try? JSONDecoder().decode([Ghostty.SemanticAnnouncement].self, from: data)
-        else { return }
-        for announcement in announcements {
-            announce(announcement.text, assertive: announcement.assertive)
-        }
+    private func takeRequests() -> [Ghostty.SemanticAnnouncement] {
+        source.announcements().flatMap { try? JSONDecoder().decode([Ghostty.SemanticAnnouncement].self, from: $0) } ?? []
     }
 
     /// Only the surface in use gets to speak.
@@ -1674,6 +1760,9 @@ class SemanticTreePresenter {
         announced = announced.filter { now() - $0.at < 2 } + [(text, now())]
         guard surfaceIsFocused, let window = view?.window else { return }
         spokeAt = now()
+        // VoiceOver would drop this one for another that comes right after it.
+        if quiet.until <= spokeAt { quiet.holdsAlerts = false }
+        quiet.until = max(quiet.until, spokeAt + SemanticRenames.delay)
         let priority: NSAccessibilityPriorityLevel = assertive ? .high : .medium
         post(window, .announcementRequested, [.announcement: text, .priority: priority.rawValue])
     }
