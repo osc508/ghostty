@@ -246,16 +246,23 @@ extension Ghostty.SemanticTree.Node {
         checked == nil && (role == "text" || role == "option" || liveness != .off)
     }
 
-    var platformLabel: String? {
+    var platformLabel: String? { withText(ownLabel) }
+
+    /// The label without the text that may come after it.
+    var ownLabel: String? {
         if isMenuItem, let label, let description { return "\(label), \(description)" }
-        return codeWithName(label) ?? (value == nil && readsValue ? nil : label)
+        return value == nil && readsValue ? nil : label
     }
 
-    /// What a piece of code says, after its name if it has one. Code is a group
-    /// here, and a screen reader reads the name of a group rather than its text.
-    /// With a caret, it reads the line that the caret is on.
-    func codeWithName(_ name: String?) -> String? {
-        guard role == "code", sel == nil, !readsValue, let text = platformText, !text.isEmpty else { return nil }
+    /// A piece of code, a note, a log or a timer. They're groups here, and
+    /// VoiceOver reads the name of a group rather than its text.
+    var isTextGroup: Bool { ["code", "note", "log", "timer"].contains(role) }
+
+    /// A name with what a text group says after it. With a caret, VoiceOver reads
+    /// the line that the caret is on.
+    func withText(_ name: String?) -> String? {
+        guard isTextGroup, sel == nil, !readsValue,
+              let text = platformText, !text.isEmpty else { return name }
         guard let name, !name.isEmpty, name != text else { return text }
         return "\(name), \(text)"
     }
@@ -931,7 +938,7 @@ class SemanticTreePresenter {
     func nameFromOthers(of node: Ghostty.SemanticTree.Node) -> String? {
         guard node.label == nil, !node.labelledBy.isEmpty else { return nil }
         let text = texts(node.labelledBy)
-        return text.isEmpty ? nil : node.codeWithName(text) ?? text
+        return text.isEmpty ? nil : text
     }
 
     /// The text of the nodes that describe one that has no description of its own.
@@ -1285,7 +1292,8 @@ class SemanticTreePresenter {
             }
             let now = element.node
             if before.children != now.children { layoutChanged = true }
-            let isRenamed = before.platformLabel != now.platformLabel || now.label == nil && (before.labelledBy != now.labelledBy
+            // A clock that ticks or a log that grows has another value, not another title.
+            let isRenamed = before.ownLabel != now.ownLabel || now.label == nil && (before.labelledBy != now.labelledBy
                 || now.labelledBy.contains { oldNodes[$0]?.label != nodes[$0]?.label || oldNodes[$0]?.value != nodes[$0]?.value })
             if isRenamed { post(element, .titleChanged, nil) }
             if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
@@ -1442,9 +1450,10 @@ class SemanticTreePresenter {
         var texts: [UInt32: SemanticRenames.Text] = [:]
         for element in [focus, activeItem(of: focus.node)].compactMap({ $0 }) where !isLive(element) {
             let node = element.node
+            // The text of a log can be long, and a new label doesn't make it news.
             texts[node.id] = .init(
                 role: node.role, name: name(of: node),
-                value: node.isTextField || node.role == "terminal" || node.protected || node.num != nil ? nil : node.value,
+                value: node.isTextGroup || node.isTextField || node.role == "terminal" || node.protected || node.num != nil ? nil : node.value,
                 description: node.description, help: node.help)
         }
         return texts

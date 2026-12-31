@@ -161,30 +161,67 @@ struct SemanticTreeTests {
         #expect(posted(.uiElementDestroyed, on: list))
     }
 
-    @Test func codeIsNamedAfterItsText() throws {
-        let code = "make\nmake install"
-        try show([node(1, "document", ["children": [2, 3, 4, 5, 6, 7]]),
-                  node(2, "code", ["value": code]),
-                  node(3, "code", ["label": "Install", "value": code]),
-                  node(4, "code", ["label": code, "value": code]),
-                  node(5, "code", ["label": "Editor", "value": code, "sel": ["anchor": 0, "focus": 0]]),
-                  node(6, "code", ["label": "Key", "value": "hunter2", "protected": true]),
-                  node(7, "note", ["value": code])], focus: 2)
-        let labels = try (2...7).map { try element($0).accessibilityLabel() }
-        #expect(labels == [code, "Install, \(code)", code, "Editor", "Key", nil])
+    /// VoiceOver reads the name of a group, which these are, and not its value.
+    @Test(arguments: ["code", "note", "log", "timer"]) func someGroupsAreNamedAfterTheirText(_ role: String) throws {
+        // The program only sends line breaks in code and logs.
+        let text = role == "code" || role == "log" ? "make\nmake install" : "make install"
+        try show([node(1, "document", ["children": [2, 3, 4, 5, 6, 7, 8]]),
+                  node(2, role, ["value": text]),
+                  node(3, role, ["label": "Install", "value": text]),
+                  node(4, role, ["label": text, "value": text]),
+                  node(5, role, ["label": "Editor", "value": text, "sel": ["anchor": 0, "focus": 0]]),
+                  node(6, role, ["label": "Key", "value": "hunter2", "protected": true]),
+                  node(7, role, ["label": "Live", "value": text, "live": "polite"]),
+                  node(8, "figure", ["label": "Chart", "value": text])], focus: 2)
+        let labels = try (2...8).map { try element($0).accessibilityLabel() }
+        #expect(labels == [text, "Install, \(text)", text, "Editor", "Key", "Live", "Chart"])
         // Another node can name it, and that can change.
         for name in ["Install", "Set up"] {
             try show([node(1, "document", ["children": [2, 3, 4]]), node(2, "text", ["value": name]),
-                      node(3, "code", ["value": code, "labelled_by": [2]]),
-                      node(4, "code", ["value": code, "labelled_by": [2], "sel": ["anchor": 0, "focus": 0]])], focus: 3)
-            #expect(try element(3).accessibilityLabel() == "\(name), \(code)")
+                      node(3, role, ["value": text, "labelled_by": [2]]),
+                      node(4, role, ["value": text, "labelled_by": [2], "sel": ["anchor": 0, "focus": 0]])], focus: 3)
+            #expect(try element(3).accessibilityLabel() == "\(name), \(text)")
             #expect(try element(4).accessibilityLabel() == name)
         }
         #expect(posted(.titleChanged, on: try element(3)))
-        try show([node(1, "document", ["children": [2]]), node(2, "code", ["value": code])], focus: 2)
+        // It can also be all there is.
+        try show([node(1, role, ["value": text])])
+        #expect(presenter.root?.accessibilityLabel() == "prog, \(text)")
         // Its text can still be read by character and line.
-        #expect(try element(2).accessibilityValue() as? String == code)
-        #expect(try element(2).accessibilityNumberOfCharacters() == code.utf16.count)
+        try show([node(1, "document", ["children": [2]]), node(2, role, ["value": text])], focus: 2)
+        #expect(try element(2).accessibilityValue() as? String == text)
+        #expect(try element(2).accessibilityNumberOfCharacters() == text.utf16.count)
+    }
+
+    /// A clock that ticks or a log that grows would never stop talking.
+    @Test(arguments: ["code", "note", "log", "timer"], [nil, "Build"] as [String?]) func textThatChangesIsNoNewName(_ role: String, _ label: String?) throws {
+        var time = 100.0
+        presenter.now = { time }
+        presenter.sinceKey = { 100 }
+        presenter.later = { time += $0; $1() }
+        for focus in [2, 3] {
+            func show(_ text: String, _ label: String?) throws {
+                time += 10
+                var fields: [String: Any] = ["value": text]
+                if let label { fields["label"] = label }
+                try self.show([node(1, "group", ["children": [2, 3]]), node(2, role, fields),
+                               node(3, "button", ["label": "Other"])], focus: focus)
+            }
+            try show("0:01", label)
+            try show("0:02", label)
+            #expect(try element(2).accessibilityLabel() == (label.map { "\($0), 0:02" } ?? "0:02"))
+            #expect(posted(.valueChanged, on: try element(2)))
+            #expect(!posted(.titleChanged, on: try element(2)))
+            #expect(program.announced == [])
+            // Another label is one, and it's said without the text if the user is there.
+            try show("0:02", "Tests")
+            #expect(posted(.titleChanged, on: try element(2)))
+            #expect(!posted(.valueChanged, on: try element(2)))
+            #expect(program.announced == (focus == 2 ? ["Tests"] : []))
+            // That's also so if both change at once.
+            try show("0:03", "Lint")
+            #expect(program.announced == (focus == 2 ? ["Lint"] : []))
+        }
     }
 
     @Test func optionsSayTheirNameAndWhetherTheyAreChecked() throws {
