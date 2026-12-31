@@ -199,7 +199,7 @@ struct SemanticTreeTests {
                   node(7, role, ["label": "Live", "value": text, "live": "polite"]),
                   node(8, "figure", ["label": "Chart", "value": text])], focus: 2)
         let labels = try (2...8).map { try element($0).accessibilityLabel() }
-        #expect(labels == [text, "Install, \(text)", text, "Editor", "Key", "Live", "Chart"])
+        #expect(labels == [text, "Install, \(text)", text, "Editor", "Key", "Live, \(text)", "Chart"])
         // Another node can name it, and that can change.
         for name in ["Install", "Set up"] {
             try show([node(1, "document", ["children": [2, 3, 4]]), node(2, "text", ["value": name]),
@@ -675,6 +675,29 @@ struct SemanticTreeTests {
         // A hint isn't what's wrong.
         #expect(try show(nil, hint: "A number") == [])
         #expect(try show("A number") == [invalid])
+    }
+
+    /// VoiceOver's cursor passes over a group that has a value and no name.
+    @Test func liveRegionsAreNamedAfterTheirText() throws {
+        func label(_ role: String, _ fields: [String: Any]) throws -> String? {
+            try show([node(1, "group", ["children": [2, 3]]), node(2, role, fields), node(3, "text", ["label": "Oven"])])
+            return try element(2).accessibilityLabel()
+        }
+        for (role, more) in [("status", [:]), ("alert", [:]), ("log", ["live": "polite"]), ("group", ["live": "assertive"])] as [(String, [String: Any])] {
+            func with(_ fields: [String: Any]) throws -> String? { try label(role, fields.merging(more) { $1 }) }
+            #expect(try with(["label": "Ready"]) == "Ready")
+            #expect(try with(["value": "Ready"]) == "Ready")
+            #expect(try with(["label": "State", "value": "Ready"]) == "State, Ready")
+            #expect(try with(["label": "State", "value": "Ready", "protected": true]) == "State")
+            #expect(try with(["labelled_by": [3], "value": "Ready"]) == "Oven, Ready")
+            // It's announced, so it isn't a new title too.
+            _ = try with(["value": "Ready"])
+            _ = try with(["value": "Done"])
+            #expect(try !posted(.titleChanged, on: element(2)) && posted(.valueChanged, on: element(2)))
+        }
+        // A static text is read from its value, and a button only has its name.
+        #expect(try label("text", ["label": "40%", "live": "polite"]) == nil)
+        #expect(try label("button", ["label": "Stop", "live": "polite"]) == "Stop")
     }
 
     /// The time is up: the button that the user is on turns from Pause into Start.

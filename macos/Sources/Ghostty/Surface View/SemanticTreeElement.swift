@@ -129,7 +129,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         // Says whose interface this is, so a program can't pass its own
         // controls off as the terminal's.
         let own = node.label ?? names
-        guard let label = node.withText(own == name ? nil : own) else { return name }
+        guard let label = node.withText(own == name ? nil : own), label != name else { return name }
         return "\(name), \(label)"
     }
 

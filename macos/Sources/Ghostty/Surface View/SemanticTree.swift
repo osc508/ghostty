@@ -248,7 +248,8 @@ extension Ghostty.SemanticTree.Node {
 
     var platformLabel: String? { withText(ownLabel) }
 
-    /// The label without the text that may come after it.
+    /// The label without the text that may come after it. Only this counts as another
+    /// title, because live regions are announced.
     var ownLabel: String? {
         if isMenuItem, let label { return [label, value == label ? nil : value, description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ") }
         return value == nil && readsValue ? nil : label
@@ -258,11 +259,16 @@ extension Ghostty.SemanticTree.Node {
     /// VoiceOver reads the name of a group rather than its text.
     var isTextGroup: Bool { ["code", "note", "log", "timer"].contains(role) }
 
-    /// A name with what a text group says after it. With a caret, VoiceOver reads
+    /// Whether it's a status, an alert or another live region that is a group. VoiceOver's
+    /// cursor passes over a group with a value and no name, so these need both.
+    private var isLiveGroup: Bool { isLiveElement && platformRole.0 == .group }
+    private var isLiveElement: Bool { readsValue && role != "text" && role != "option" }
+
+    /// A name with what a text group or a live region says after it. With a caret, VoiceOver reads
     /// the line that the caret is on.
     func withText(_ name: String?) -> String? {
-        guard isTextGroup, sel == nil, !readsValue,
-              let text = platformText, !text.isEmpty else { return name }
+        guard isTextGroup || isLiveGroup, sel == nil,
+              let text = platformText, !text.isEmpty else { return name ?? (isLiveElement ? label : nil) }
         guard let name, !name.isEmpty, name != text else { return text }
         return "\(name), \(text)"
     }
