@@ -179,6 +179,8 @@ extension Ghostty.SemanticTree.Node {
         ["region", "group", "listbox", "list", "tree", "table", "grid", "menu", "toolbar", "radiogroup", "figure", "tabpanel"].contains(role)
     }
 
+    var isRow: Bool { platformRole.0 == .row }
+
     /// Whether it's one of a list, which the focus goes through with the arrow keys.
     var isItem: Bool {
         ["option", "treeitem", "row", "menuitem", "menuitemcheckbox", "menuitemradio"].contains(role)
@@ -932,6 +934,11 @@ class SemanticTreePresenter {
     /// about what's wrong with it, and what the program asked for.
     private var opening: [String] = []
     private var problem: String?
+    /// What the focused control says now that VoiceOver doesn't say by itself. Only
+    /// the latest counts, such as the last of the lines that a held key scrolls by.
+    private var answer: String?
+    /// When the focus last moved.
+    private var arrivedAt = -TimeInterval.infinity
     private var requests: [Ghostty.SemanticAnnouncement] = []
     /// How often it was decided when to say them. Only the latest counts.
     private var plans = 0
@@ -1415,22 +1422,53 @@ class SemanticTreePresenter {
         notifyCells()
         let arrived = focused != nil && focused !== oldFocus && surfaceIsFocused
         if old != nil, focused !== oldFocus, surfaceIsFocused { focusMoves += 1 }
+        if focused !== oldFocus { arrivedAt = now() }
         // What was already there when the program appeared isn't news.
         let changed = old != nil && holdChanges(from: oldText)
         requests += takeRequests()
         introduce(from: oldWhereabouts)
         if let focus = focused, focus === oldFocus, let before = oldNodes[focus.node.id] {
-            if !focus.node.hasSameState(as: before) { spokeAt = now() }
+            let word = focus.node.isRow && focus.node.checked != before.checked ? SemanticWords.checked(focus.node) : nil
+            if !focus.node.hasSameState(as: before), word == nil { spokeAt = now() }
             // VoiceOver says nothing by itself when the focused element becomes invalid or busy.
             opening += [openingWord(for: focus.node, before: before)].compactMap { $0 } + SemanticWords.problems(of: focus.node, since: before)
             // What's wrong is in the description. It comes with a new name anyway.
             let description = description(of: focus.node)
             if focus.node.invalid, description != oldDescription, name(of: focus.node) == oldName { problem = description }
+            if let text = word ?? newValue(of: focus, since: before) { answer = text }
+            if name(of: focus.node) == oldName, description != oldDescription, let description, !description.isEmpty,
+               describesKey(focus, since: before) { answer = description }
         }
         announceRenames()
         let ticked = focused.map { $0 === oldFocus && $0.node.checked != oldNodes[$0.node.id]?.checked } ?? false
         let item = focused.flatMap { activeItem(of: $0.node) }
         planNews(changed: changed, arrived: arrived, ticked: ticked, newItem: item !== oldItem ? item : nil)
+    }
+
+    /// Whether a key was pressed since the focus came here, so that what changes now
+    /// is likely to come of it.
+    private var hasAnsweredKey: Bool {
+        let elapsed = sinceKey()
+        return elapsed < 1 && now() - elapsed > arrivedAt
+    }
+
+    /// Whether a new description is all that a key did, such as "lines 2 to 9 of 59" after
+    /// scrolling. VoiceOver isn't told about descriptions, and says whatever else is new.
+    /// One that changes by itself, or while the user types, would be a nuisance.
+    private func describesKey(_ focus: SemanticTreeElement, since old: Ghostty.SemanticTree.Node) -> Bool {
+        let node = focus.node
+        return hasAnsweredKey && !node.hasCaret && !node.invalid && !isLive(focus) && node.hasSameState(as: old)
+            && node.value == old.value && node.num == old.num
+    }
+
+    /// The choice that an arrow key put in a combo box that can be typed in. VoiceOver
+    /// takes it for an edit, and only reads the letters that differ from the last one.
+    /// An item of its list is read by itself.
+    private func newValue(of focus: SemanticTreeElement, since old: Ghostty.SemanticTree.Node) -> String? {
+        let node = focus.node
+        guard node.role == "combobox", node.isTextField, !node.protected, activeItem(of: node) == nil,
+              node.value != old.value, let value = node.value, !value.isEmpty, lastKey == .moves, hasAnsweredKey else { return nil }
+        return value
     }
 
     private struct CellPlace {
@@ -1514,7 +1552,7 @@ class SemanticTreePresenter {
             let isRenamed = before.ownLabel != now.ownLabel || now.label == nil && (before.labelledBy != now.labelledBy
                 || now.labelledBy.contains { oldNodes[$0]?.label != nodes[$0]?.label || oldNodes[$0]?.value != nodes[$0]?.value })
             if isRenamed { post(element, .titleChanged, nil) }
-            notifyText(of: element, from: before, to: now)
+            notifyText(of: element, from: before, to: now, isLeft: element === oldFocus && element !== focused)
             // So that VoiceOver's cursor goes along. Only for the element that it's likely
             // to be on, because everything moves when a program scrolls.
             if element === focused, element === oldFocus, let old = before.bounds, let new = now.bounds, old != new {
@@ -1579,7 +1617,8 @@ class SemanticTreePresenter {
     private func notifyText(
         of element: SemanticTreeElement,
         from before: Ghostty.SemanticTree.Node,
-        to node: Ghostty.SemanticTree.Node
+        to node: Ghostty.SemanticTree.Node,
+        isLeft: Bool
     ) {
         let isInUse = element === focused && surfaceIsFocused
         if element === focused, !isInUse || toldCaret.map({ $0.element !== element }) ?? false { toldCaret = nil }
@@ -1587,7 +1626,8 @@ class SemanticTreePresenter {
         // Text that only shows an item of a list, say, has no caret.
         guard node.hasCaret, isInUse else {
             if !isEqual(before.platformValue, node.platformValue) { post(element, .valueChanged, nil) }
-            if before.sel != node.sel, node.hasCaret { post(element, .selectedTextChanged, nil) }
+            // VoiceOver would read the line of the caret in a field that the user has just left.
+            if before.sel != node.sel, node.hasCaret, !isLeft { post(element, .selectedTextChanged, nil) }
             return
         }
         caretMoves += 1
@@ -1884,7 +1924,7 @@ class SemanticTreePresenter {
         // Only the surface in use gets to speak, and it's old news later on.
         guard surfaceIsFocused else {
             plans += 1
-            (held, requests, opening, problem) = ([:], [], [], nil)
+            (held, requests, opening, problem, answer) = ([:], [], [], nil, nil)
             return
         }
         let time = now()
@@ -1899,8 +1939,8 @@ class SemanticTreePresenter {
             // An alert would cut "checked" off too, so it waits as after a focus change.
             quiet = (max(quiet.until, time + SemanticRenames.delay), true)
         }
-        guard !held.isEmpty || !requests.isEmpty || !opening.isEmpty || problem != nil,
-              arrived || isTyping || changed || !requests.isEmpty || !opening.isEmpty || problem != nil
+        guard !held.isEmpty || !requests.isEmpty || !opening.isEmpty || problem != nil || answer != nil,
+              arrived || isTyping || changed || !requests.isEmpty || !opening.isEmpty || problem != nil || answer != nil
         else { return }
 
         var due = time
@@ -1913,7 +1953,7 @@ class SemanticTreePresenter {
         }
         // Only when nothing else has to be said, as that comes with it otherwise.
         liveAt.removeAll { time - $0 >= 1 }
-        if requests.isEmpty, opening.isEmpty, problem == nil, liveAt.count >= Self.liveLimit {
+        if requests.isEmpty, opening.isEmpty, problem == nil, answer == nil, liveAt.count >= Self.liveLimit {
             due = max(due, liveAt[liveAt.count - Self.liveLimit] + 1)
         }
         plans += 1
@@ -1928,9 +1968,15 @@ class SemanticTreePresenter {
 
     /// `cutsOff` is whether something urgent may cut off what VoiceOver is saying.
     private func sayNews(cutsOff: Bool) {
-        let assertive = cutsOff && isUrgent
+        let assertive = cutsOff && isUrgent || answerInterrupts
         let text = Self.joined(takeNews())
         if !text.isEmpty { announce(text, assertive: assertive) }
+    }
+
+    /// Whether what waits is the answer to a key. VoiceOver would finish its hint first. It
+    /// never cuts off what was said since the key.
+    private var answerInterrupts: Bool {
+        answer != nil && hasAnsweredKey && now() - sinceKey() > spokeAt
     }
 
     /// Whether an alert or an assertive announcement waits.
@@ -1947,8 +1993,8 @@ class SemanticTreePresenter {
         announced += messages.map { ($0, now()) }
         // An alert often says what's wrong as well.
         let wrong = problem.flatMap { problem in messages.contains { $0.contains(problem) } ? nil : problem }
-        defer { (held, requests, opening, problem) = ([:], [], [], nil) }
-        return opening + [wrong].compactMap { $0 } + messages
+        defer { (held, requests, opening, problem, answer) = ([:], [], [], nil, nil) }
+        return opening + [answer, wrong].compactMap { $0 } + messages
     }
 
     /// One announcement from several, without saying the same thing twice.
@@ -1991,6 +2037,16 @@ enum SemanticWords {
     static let busy = words(in: "SCRBusyIndicator")["busy"] ?? "busy"
 
     static func state(_ english: String) -> String { general[english] ?? english }
+
+    /// Whether a row is checked. VoiceOver says it for a checkbox, but doesn't read a row's value.
+    static func checked(_ node: Ghostty.SemanticTree.Node) -> String? {
+        guard node.isRow, let checked = node.checked else { return nil }
+        switch checked {
+        case .off: return state("unchecked")
+        case .on: return state("checked")
+        case .mixed: return general["mixedChecked"] ?? "mixed"
+        }
+    }
 
     /// What is invalid or busy in a node, and wasn't yet in the old one if there is one.
     static func problems(of node: Ghostty.SemanticTree.Node, since old: Ghostty.SemanticTree.Node? = nil) -> [String] {

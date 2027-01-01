@@ -681,6 +681,134 @@ struct SemanticTreeTests {
         #expect(try show("A number") == [invalid])
     }
 
+    /// Shows something 10 ms after a key press or without one, 10 seconds after the last, and
+    /// returns what was announced, with "!" where it cut off what was being said.
+    func keyAnswers() -> (_ key: UInt16?, _ nodes: [[String: Any]], _ focus: Int) throws -> [String] {
+        final class Keys { var at = -100.0 }
+        let wait = keepTime(), keys = Keys(), presenter = presenter, program = program
+        presenter.sinceKey = { presenter.now() - keys.at }
+        return { key, nodes, focus in
+            _ = wait(10)
+            if let key {
+                keys.at = presenter.now()
+                presenter.keyPressed(key)
+            }
+            _ = wait(0.01)
+            program.interrupted = []
+            try self.show(nodes, focus: focus)
+            // Announcements that don't wait are made at once.
+            let atOnce = program.announced, interrupted = program.interrupted
+            let later = wait(1)
+            let all = interrupted + program.interrupted
+            return (atOnce + later).map { all.contains($0) ? "!\($0)" : $0 }
+        }
+    }
+
+    @Test func aNewDescriptionAnswersAKey() throws {
+        let press = keyAnswers()
+        func lines(_ text: String, key: UInt16? = 125, focus: Int = 2, role: String = "group", _ fields: [String: Any] = [:]) throws -> [String] {
+            try press(key, [node(1, "document", ["children": [2, 3]]), node(2, role, ["label": "Log", "description": text].merging(fields) { $1 }),
+                            node(3, "button", ["label": "Close"])], focus)
+        }
+        _ = try lines("lines 1 to 8 of 59")
+        #expect(try lines("lines 2 to 9 of 59") == ["!lines 2 to 9 of 59"])
+        #expect(try lines("lines 2 to 9 of 59") == [])
+        // One that changes by itself, or that the user isn't at, or that VoiceOver reads on arrival.
+        #expect(try lines("lines 3 to 10 of 59", key: nil) == [])
+        #expect(try lines("lines 4 to 11 of 59", focus: 3) == [])
+        #expect(try lines("lines 5 to 12 of 59") == [])
+        // VoiceOver says what else is new, and what the user types.
+        #expect(try lines("loud", role: "slider", ["num": 1]) == [])
+        #expect(try lines("louder", role: "slider", ["num": 2]) == [])
+        _ = try lines("2 letters left", key: 0, role: "textbox", ["value": "a"])
+        #expect(try lines("1 letter left", key: 0, role: "textbox", ["value": "ab"]) == [])
+    }
+
+    @Test func aHeldKeySaysTheLastDescription() throws {
+        let wait = keepTime(), presenter = presenter
+        var keyAt = 0.0
+        presenter.sinceKey = { presenter.now() - keyAt }
+        try show([node(1, "group", ["description": "line 0"])])
+        _ = wait(10)
+        var said: [String] = []
+        for line in 1...10 {
+            keyAt = presenter.now()
+            _ = wait(0.001)
+            try show([node(1, "group", ["description": "line \(line)"])])
+            said += program.announced + wait(0.03)
+        }
+        said += wait(1)
+        #expect(said.first == "line 1")
+        #expect(said.last == "line 10")
+        #expect(said.count <= 4)
+        #expect(Set(said).count == said.count)
+    }
+
+    /// VoiceOver doesn't read the value of a row.
+    @Test func rowsSayWhetherTheyAreChecked() throws {
+        let checked = SemanticWords.state("checked"), unchecked = SemanticWords.state("unchecked")
+        let press = keyAnswers()
+        func show(_ state: Any, key: UInt16? = 49, role: String = "treeitem", focus: Int = 2, status: String = "") throws -> [String] {
+            try press(key, [node(1, role == "row" ? "table" : "tree", ["children": [2, 3, 4]]), node(2, role, ["label": "docs", "checked": state]),
+                            node(3, role, ["label": "notes"]), node(4, "status", ["label": status])], focus)
+        }
+        for role in ["treeitem", "row"] {
+            _ = try show(false, role: role)
+            #expect(try element(2).accessibilityCustomContent.map(\.value).first == unchecked)
+            #expect(try element(3).accessibilityCustomContent.allSatisfy { ![checked, unchecked].contains($0.value) })
+            #expect(try show(true, role: role) == ["!\(checked)"])
+            #expect(try element(2).accessibilityCustomContent.map(\.value).first == checked)
+            #expect(try show("mixed", role: role) == ["!" + SemanticWords.state("mixedChecked")])
+            // With what the program says about it, and by itself.
+            #expect(try show(false, role: role, status: "0 selected") == ["!\(unchecked), 0 selected"])
+            #expect(try show(true, key: nil, role: role, status: "0 selected") == [checked])
+            // Not one that the user isn't at.
+            #expect(try show(false, role: role, focus: 3, status: "0 selected") == [])
+        }
+    }
+
+    /// VoiceOver would only read the letters that differ.
+    @Test func aChoiceInAComboBoxIsReadWhole() throws {
+        let press = keyAnswers(), program = program
+        func show(_ value: String, key: UInt16? = 125, active: Int? = nil) throws -> [String] {
+            var field: [String: Any] = ["label": "Color", "value": value, "sel": ["anchor": 0, "focus": 0]]
+            field["active"] = active
+            return try press(key, [node(1, "group", ["children": [2, 3]]), node(2, "combobox", field),
+                                   node(3, "listbox", ["children": [4]]), node(4, "option", ["label": "blue"])], 2)
+        }
+        _ = try show("red")
+        #expect(try show("green") == ["!green"])
+        #expect(program.posted.contains { $0.1 == .valueChanged })
+        // The program may say it too.
+        program.announcements = #"[{"text":"blue","assertive":false}]"#
+        #expect(try show("blue") == ["!blue"])
+        program.announcements = nil
+        // Typing is echoed, and one that changes by itself isn't an answer.
+        #expect(try show("blues", key: 1) == [])
+        #expect(try show("red", key: nil) == [])
+        // VoiceOver reads the item.
+        _ = try show("red", active: 4)
+        #expect(try show("blue", active: 4) == [])
+    }
+
+    /// VoiceOver would read the line of the caret in the field that the focus leaves.
+    @Test func aFieldThatTheFocusLeavesKeepsQuiet() throws {
+        func show(_ caret: Int, focus: Int) throws {
+            try self.show([node(1, "group", ["children": [2, 3]]), node(2, "textbox", ["label": "Name", "value": "Ada", "sel": ["anchor": caret, "focus": caret]]),
+                           node(3, "textbox", ["label": "City", "value": "", "sel": ["anchor": 0, "focus": 0]])], focus: focus)
+        }
+        try show(3, focus: 2)
+        try show(0, focus: 3)
+        #expect(!posted(.selectedTextChanged, on: try element(2)))
+        #expect(posted(.focusedUIElementChanged, on: try element(3)))
+        // One that the user wasn't at, and the one that the user is at.
+        try show(1, focus: 3)
+        #expect(posted(.selectedTextChanged, on: try element(2)))
+        try show(1, focus: 2)
+        try show(2, focus: 2)
+        #expect(posted(.selectedTextChanged, on: try element(2)))
+    }
+
     /// VoiceOver's cursor passes over a group that has a value and no name.
     @Test func liveRegionsAreNamedAfterTheirText() throws {
         func label(_ role: String, _ fields: [String: Any]) throws -> String? {

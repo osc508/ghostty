@@ -141,7 +141,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         get {
             guard !node.isMenuItem else { return [] }
             let description = node.description ?? presenter?.descriptionFromOthers(of: node)
-            return ([presenter?.newHeaders(of: self)] + SemanticWords.problems(of: node) + [node.valueBesideState, description, placeInBranch]).compactMap { $0 }.filter { !$0.isEmpty }.map {
+            return ([presenter?.newHeaders(of: self), SemanticWords.checked(node)] + SemanticWords.problems(of: node) + [node.valueBesideState, description, placeInBranch]).compactMap { $0 }.filter { !$0.isEmpty }.map {
                 let content = AXCustomContent(label: "", value: $0)
                 content.importance = .high
                 return content
