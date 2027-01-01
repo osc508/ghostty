@@ -1623,6 +1623,166 @@ struct SemanticTreeTests {
         #expect(try placeholder(["value": "hunter2", "protected": true]) == nil)
     }
 
+    /// What VoiceOver is told when a text with lines is shown: each
+    /// notification about it with its direction and granularity, if it has them.
+    func textEvents() -> () -> [String] {
+        final class Events { var list: [String] = [] }
+        let events = Events(), post = presenter.post
+        presenter.sinceKey = { 0 }
+        presenter.post = { element, notification, info in
+            if notification == .valueChanged { events.list.append("value") }
+            if notification == .selectedTextChanged {
+                let parts = ["AXTextSelectionDirection", "AXTextSelectionGranularity"].compactMap { info?[.init(rawValue: $0)] as? Int }
+                events.list.append((["caret"] + parts.map(String.init)).joined(separator: " "))
+            }
+            if let text = info?[.announcement] as? String { events.list.append("\"\(text)\"") }
+            post(element, notification, info)
+        }
+        return {
+            defer { events.list = [] }
+            return events.list
+        }
+    }
+
+    func rows(_ range: ClosedRange<Int>) -> String { range.map { "row \($0)\n" }.joined() }
+
+    func showText(_ text: String, _ caret: Int, anchor: Int? = nil) throws {
+        try show([node(1, "textbox", ["multiline": true, "value": text, "sel": ["anchor": anchor ?? caret, "focus": caret]])])
+    }
+
+    @Test func caretMovesSayHowFarTheyWent() throws {
+        let events = textEvents()
+        func put(_ text: String, _ caret: Int, anchor: Int? = nil) throws -> [String] {
+            _ = events()
+            try showText(text, caret, anchor: anchor)
+            return events()
+        }
+        presenter.keyPressed(125)
+        _ = try put(rows(1...4), 0)
+        // A character, a word, and the next line and the one before.
+        #expect(try put(rows(1...4), 1) == ["caret 4 1"])
+        #expect(try put(rows(1...4), 4) == ["caret 4 2"])
+        #expect(try put(rows(1...4), 6) == ["caret 4 3"])
+        #expect(try put(rows(1...4), 0) == ["caret 3 3"])
+        // VoiceOver wouldn't read the line after a longer way, but has to know where the caret is.
+        #expect(try put(rows(1...4), 18) == ["caret", "\"row 4\""])
+        // The next lines scroll in, at the same offset and then at another.
+        #expect(try put(rows(2...5), 18) == ["value", "caret", "\"row 5\""])
+        #expect(try put(rows(1...4), 6) == ["value", "caret", "\"row 2\""])
+        #expect(try put(rows(3...6), 0) == ["value", "caret", "\"row 3\""])
+        // A page that has nothing in common with the last one.
+        #expect(try put(rows(11...14), 7) == ["value", "caret", "\"row 12\""])
+        // What's selected is left to VoiceOver, and so is typing.
+        #expect(try put(rows(11...14), 10, anchor: 7) == ["caret"])
+        #expect(try put(rows(11...14), 14) == ["caret 4 3"])
+        #expect(try put(rows(11...12) + "xrow 13\n" + rows(14...14), 15) == ["value", "caret"])
+        // VoiceOver takes a letter for typing, so it wouldn't read the line.
+        _ = try put(rows(1...4), 0)
+        presenter.keyPressed(38)
+        #expect(try put(rows(1...4), 6) == ["caret", "\"row 2\""])
+        #expect(try put(rows(1...4), 0) == ["caret", "\"row 1\""])
+        #expect(try put(rows(1...4), 1) == ["caret 4 1"])
+    }
+
+    @Test func aTextThatScrollsUnderTheCaretIsToldWithTheNextMove() throws {
+        let events = textEvents()
+        presenter.keyPressed(125)
+        try showText(rows(1...4), 12)
+        _ = events()
+        try showText(rows(2...5), 6)
+        #expect(events() == [])
+        try showText(rows(2...5), 12)
+        #expect(events() == ["value", "caret", "\"row 4\""])
+        try showText(rows(2...5), 18)
+        #expect(events() == ["caret 4 3"])
+    }
+
+    @Test func emptyLinesAreSaid() throws {
+        let events = textEvents()
+        presenter.keyPressed(125)
+        // Line 3 is empty and line 5 only has spaces.
+        let text = "row 1\nrow 2\n\nrow 4\n   \nrow 6\n"
+        try showText(text, 6)
+        _ = events()
+        try showText(text, 12)
+        #expect(events() == ["caret", "\" \""])
+        try showText(text, 13)
+        #expect(events() == ["caret 4 3"])
+        try showText(text, 19)
+        #expect(events() == ["caret", "\" \""])
+        // An empty line scrolls in.
+        try showText("row 0\nrow 1\nrow 2\n", 12)
+        _ = events()
+        try showText("row 1\nrow 2\n\n", 12)
+        #expect(events() == ["value", "caret", "\" \""])
+    }
+
+    @Test func aNewLineAtTheBottomIsNotAMove() throws {
+        let events = textEvents()
+        try showText(rows(1...4), 23)
+        _ = events()
+        presenter.keyPressed(36)
+        try showText(rows(2...4) + "\n", 18)
+        #expect(events() == ["value", "caret"])
+        // Nobody has pressed a key, so it's the program that does this.
+        presenter.keyPressed(38)
+        presenter.sinceKey = { 60 }
+        try showText(rows(1...4), 6)
+        #expect(events() == ["value", "caret"])
+    }
+
+    @Test func aHeldKeySaysTheFirstLineAndTheLast() throws {
+        let events = textEvents(), wait = keepTime()
+        func hold(_ key: UInt16) throws -> [String] {
+            try showText(rows(10...13), 0)
+            _ = wait(10)
+            _ = events()
+            // The caret goes down to the last line, and then the text scrolls.
+            for i in 1...30 {
+                presenter.keyPressed(key)
+                try showText(rows(10 + max(i - 3, 0)...13 + max(i - 3, 0)), min(i, 3) * 7)
+                _ = wait(0.033)
+            }
+            return events()
+        }
+        #expect(try hold(38) == ["caret", "\"row 11\""])
+        #expect(wait(0.1) == [])
+        #expect(events() == [])
+        #expect(wait(0.1) == ["row 40"])
+        #expect(events() == ["value", "caret", "\"row 40\""])
+        // The next one is an ordinary move again.
+        _ = wait(1)
+        try showText(rows(37...40), 14)
+        #expect(events() == ["caret", "\"row 39\""])
+        // Every line has its turn with an arrow key.
+        #expect(try hold(125).filter { $0.hasPrefix("\"") }.count == 27)
+    }
+
+    @Test func typingEndsTheWaitOfAMove() throws {
+        let events = textEvents(), wait = keepTime()
+        try showText(rows(1...4), 0)
+        _ = wait(10)
+        try showText(rows(1...4), 6)
+        _ = wait(0.1)
+        _ = events()
+        try showText(rows(1...4), 12)
+        #expect(events() == [])
+        try showText(rows(1...2) + "x" + rows(3...4), 13)
+        #expect(events() == ["value", "caret"])
+        #expect(wait(1) == [])
+        #expect(events() == [])
+        // Someone who has gone elsewhere doesn't hear it either.
+        try showText(rows(1...4), 0)
+        _ = wait(10)
+        try showText(rows(1...4), 6)
+        _ = wait(0.1)
+        try showText(rows(1...4), 18)
+        program.isFocused = false
+        _ = events()
+        #expect(wait(1) == [])
+        #expect(events() == [])
+    }
+
     @Test func passwordsAreNotRead() throws {
         try show([node(1, "textbox", ["protected": true, "value": "hunter2"])])
         #expect(try element(1).accessibilitySubrole() == .secureTextField)

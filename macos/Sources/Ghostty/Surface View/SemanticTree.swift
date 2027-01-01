@@ -143,6 +143,15 @@ extension Ghostty.SemanticTree.Node {
     /// text can be set. The user types in an embedded terminal too.
     var isEditable: Bool { (isTextField && role != "combobox" || role == "terminal") && !readonly && !disabled }
 
+    var hasSelection: Bool { sel.map { $0.anchor != $0.focus } ?? false }
+
+    /// The line that the caret is on, without its end.
+    var caretLine: String {
+        let text = platformText ?? ""
+        let line = SemanticText.line(at: SemanticText.utf16Offset(sel?.focus ?? 0, in: text), in: text)
+        return (text as NSString).substring(with: SemanticText.lines(text)[line]).trimmingCharacters(in: .newlines)
+    }
+
     /// Whether there's text with a caret to follow. Programs that show a text to
     /// read or edit, rather than a field, say where the caret is in it.
     var hasCaret: Bool {
@@ -381,6 +390,77 @@ enum SemanticText {
     static func line(at offset: Int, in text: String) -> Int {
         let lines = lines(text)
         return lines.firstIndex { offset < NSMaxRange($0) } ?? lines.count - 1
+    }
+}
+
+/// How the caret got from one place in a text to another. VoiceOver can only
+/// guess that from the offsets, and guesses wrong when it's further than a line.
+struct SemanticCaretMove: Equatable {
+    /// How many lines down, or up if it's negative.
+    var lines = 0
+    /// How many characters forward in the same line, or back if it's negative.
+    var characters = 0
+    /// Whether the program sent another part of a longer text, such as the lines
+    /// that are visible now. Nobody edited anything then.
+    var isOtherPart = false
+
+    var isMove: Bool { lines != 0 || characters != 0 }
+
+    /// Nil if the text was edited.
+    init?(from old: Ghostty.SemanticTree.Node, to new: Ghostty.SemanticTree.Node) {
+        guard new.hasCaret, !new.protected, let from = old.sel?.focus, let to = new.sel?.focus else { return nil }
+        let before = old.platformText ?? "", after = new.platformText ?? ""
+        var shift = 0
+        if before != after {
+            guard new.multiline || !new.isTextField, let shifted = Self.shift(from: before, to: after) else { return nil }
+            shift = shifted
+            isOtherPart = true
+        }
+        let start = SemanticText.utf16Offset(from, in: before), end = SemanticText.utf16Offset(to, in: after)
+        let line = SemanticText.line(at: end, in: after)
+        lines = line - SemanticText.line(at: start, in: before) - shift
+        guard lines == 0 else { return }
+        // It's the same line, so count from where it starts, wherever that is now.
+        let column = start - SemanticText.lines(before)[line - shift].location
+        let whole = SemanticText.lines(after)[line]
+        let position = end - whole.location
+        let passed = NSRange(location: whole.location + min(column, position), length: abs(position - column))
+        guard NSMaxRange(passed) <= NSMaxRange(whole) else { return }
+        characters = (after as NSString).substring(with: passed).count * (position < column ? -1 : 1)
+    }
+
+    /// How many lines further down the lines of one part are in another, if both
+    /// are parts of the same text. A part that only grew or shrank was edited.
+    private static func shift(from old: String, to new: String) -> Int? {
+        let old = parts(old), new = parts(new)
+        func overlap(_ first: [Substring], _ second: [Substring]) -> Int? {
+            (1..<max(first.count, 1)).first { skip in
+                let common = first.count - skip
+                return common < second.count && first[skip...].elementsEqual(second[..<common])
+                    && second[..<common].contains { !$0.allSatisfy(\.isWhitespace) }
+            }
+        }
+        if let down = overlap(old, new) { return -down }
+        if let up = overlap(new, old) { return up }
+        // Far enough away to have no line in common, so there's no telling which
+        // way. In a short text, it's more likely that all of it was replaced.
+        guard min(old.count, new.count) > 3, Set(old).isDisjoint(with: Set(new)) else { return nil }
+        return -old.count
+    }
+
+    private static func parts(_ text: String) -> [Substring] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.last == "" ? lines.dropLast() : lines
+    }
+
+    /// What WebKit says about a move, in the values of its AXObjectCacheMac.mm.
+    var info: [NSAccessibility.NotificationUserInfoKey: Any] {
+        let isBack = lines < 0 || characters < 0
+        return [
+            .init(rawValue: "AXTextStateChangeType"): 2, // the selection moved
+            .init(rawValue: "AXTextSelectionDirection"): isBack ? 3 : 4, // previous or next
+            .init(rawValue: "AXTextSelectionGranularity"): lines != 0 ? 3 : abs(characters) == 1 ? 1 : 2, // line, character or word
+        ]
     }
 }
 
@@ -861,6 +941,14 @@ class SemanticTreePresenter {
     /// or which would cut off the announcement. After a focus move that goes for
     /// alerts too.
     private var quiet = (until: -TimeInterval.infinity, holdsAlerts: false)
+    /// The field with the focus as VoiceOver was last told about it, if the caret
+    /// has moved on since.
+    private var toldCaret: (element: SemanticTreeElement, node: Ghostty.SemanticTree.Node)?
+    private var caretMovedAt = -TimeInterval.infinity
+    /// How often the caret has moved or the text has changed. Only the latest counts.
+    private var caretMoves = 0
+    private var lastKey = Key.other
+    private enum Key { case moves, edits, other }
     /// When live regions were announced in the last second.
     private var liveAt: [TimeInterval] = []
 
@@ -1426,7 +1514,7 @@ class SemanticTreePresenter {
             let isRenamed = before.ownLabel != now.ownLabel || now.label == nil && (before.labelledBy != now.labelledBy
                 || now.labelledBy.contains { oldNodes[$0]?.label != nodes[$0]?.label || oldNodes[$0]?.value != nodes[$0]?.value })
             if isRenamed { post(element, .titleChanged, nil) }
-            if !isEqual(before.platformValue, now.platformValue) { post(element, .valueChanged, nil) }
+            notifyText(of: element, from: before, to: now)
             // So that VoiceOver's cursor goes along. Only for the element that it's likely
             // to be on, because everything moves when a program scrolls.
             if element === focused, element === oldFocus, let old = before.bounds, let new = now.bounds, old != new {
@@ -1435,7 +1523,6 @@ class SemanticTreePresenter {
             }
             if before.invalid != now.invalid { post(element, .invalidStatusChanged, nil) }
             if before.busy != now.busy { post(element, .elementBusyChanged, nil) }
-            if before.sel != now.sel, now.hasCaret { post(element, .selectedTextChanged, nil) }
             if before.expanded != now.expanded, let expanded = now.expanded {
                 let isRow = now.role == "treeitem" || now.role == "row"
                 post(element, !isRow ? .expandedChanged : expanded ? .rowExpanded : .rowCollapsed, nil)
@@ -1460,6 +1547,99 @@ class SemanticTreePresenter {
         if suggestion == nil, let focus, let item = activeItem(of: focus.node), item !== oldItem, surfaceIsFocused {
             post(focus, .selectedChildrenChanged, nil)
         }
+    }
+
+    /// Moves that come closer together than this are one, and it's told once the
+    /// caret has rested. Otherwise VoiceOver gets a line for each repeat of a key
+    /// that's held down, and can't say any of them.
+    static let quickMove: TimeInterval = 0.25
+    static let caretRest: TimeInterval = 0.15
+
+    /// A key was pressed in the surface. People skim with the arrow keys, and hear
+    /// the beginning of every line, so these moves never wait.
+    func keyPressed(_ keyCode: UInt16) {
+        switch keyCode {
+        case 115, 116, 119, 121, 123...126: lastKey = .moves // Home, Page Up, End, Page Down and the arrows
+        case 36, 48, 51, 76, 117: lastKey = .edits // Return, Tab, Delete, Enter and Forward Delete
+        default: lastKey = .other
+        }
+    }
+
+    /// Nil if the text was edited, or if the user isn't the one who does this.
+    private func caretMove(
+        from old: Ghostty.SemanticTree.Node,
+        to new: Ghostty.SemanticTree.Node
+    ) -> SemanticCaretMove? {
+        // What a shell prints also moves its caret and its lines.
+        guard new.role != "terminal", sinceKey() < 5, let move = SemanticCaretMove(from: old, to: new) else { return nil }
+        // A new line at the bottom looks like scrolling.
+        return move.isOtherPart && lastKey == .edits ? nil : move
+    }
+
+    private func notifyText(
+        of element: SemanticTreeElement,
+        from before: Ghostty.SemanticTree.Node,
+        to node: Ghostty.SemanticTree.Node
+    ) {
+        let isInUse = element === focused && surfaceIsFocused
+        if element === focused, !isInUse || toldCaret.map({ $0.element !== element }) ?? false { toldCaret = nil }
+        guard !isEqual(before.platformValue, node.platformValue) || before.sel != node.sel else { return }
+        // Text that only shows an item of a list, say, has no caret.
+        guard node.hasCaret, isInUse else {
+            if !isEqual(before.platformValue, node.platformValue) { post(element, .valueChanged, nil) }
+            if before.sel != node.sel, node.hasCaret { post(element, .selectedTextChanged, nil) }
+            return
+        }
+        caretMoves += 1
+        let told = toldCaret?.node ?? before
+        let time = now()
+        if !node.hasSelection, let step = caretMove(from: before, to: node) {
+            // The text went by under the caret, which is still on its line. The next
+            // move is told from where VoiceOver thinks that it is.
+            if !step.isMove { return toldCaret = (element, told) }
+            let isQuick = time - caretMovedAt < Self.quickMove
+            caretMovedAt = time
+            if isQuick, lastKey != .moves {
+                toldCaret = (element, told)
+                later(Self.caretRest) { [weak self, caretMoves] in
+                    guard let self, self.caretMoves == caretMoves, let told = toldCaret else { return }
+                    toldCaret = nil
+                    guard told.element === focused, surfaceIsFocused else { return }
+                    tellText(of: told.element, from: told.node, to: told.element.node)
+                }
+                return
+            }
+        }
+        toldCaret = nil
+        tellText(of: element, from: told, to: node)
+    }
+
+    private func tellText(
+        of element: SemanticTreeElement,
+        from before: Ghostty.SemanticTree.Node,
+        to node: Ghostty.SemanticTree.Node
+    ) {
+        let isChanged = !isEqual(before.platformValue, node.platformValue)
+        guard let move = caretMove(from: before, to: node), move.isMove,
+              !node.hasSelection, !before.hasSelection || move.lines != 0 else {
+            if isChanged { post(element, .valueChanged, nil) }
+            if before.sel != node.sel { post(element, .selectedTextChanged, nil) }
+            return
+        }
+        let line = node.caretLine, isBlank = line.allSatisfy(\.isWhitespace)
+        // VoiceOver only reads the line if an arrow key took the caret to the next one or
+        // the one before, in the same text, and says nothing at all about an empty one.
+        // After a letter it takes the move for typing, and reads the word at the caret.
+        guard move.isOtherPart || abs(move.lines) > 1 || (move.lines != 0 && (isBlank || lastKey != .moves)) else {
+            return post(element, .selectedTextChanged, move.info)
+        }
+        // It compares the next move with the text and the caret that it was last told
+        // about, so it needs both, although it reads the wrong thing for them. What was
+        // moved to comes last, to cut that off.
+        if isChanged { post(element, .valueChanged, nil) }
+        post(element, .selectedTextChanged, nil)
+        // A space is what it says for an empty line.
+        say(isBlank ? " " : line)
     }
 
     private func isEqual(_ a: Any?, _ b: Any?) -> Bool {
