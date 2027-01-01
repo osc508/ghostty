@@ -82,6 +82,8 @@ extension Ghostty {
             let pressed: Bool?
             /// What it opens: a menu, listbox, tree, grid or dialog.
             let hasPopup: String?
+            /// Which way it goes, if the program says so: horizontal or vertical.
+            let orientation: String?
             let busy: Bool
             let disabled: Bool
             let required: Bool
@@ -302,8 +304,10 @@ extension Ghostty.SemanticTree.Node {
     /// its scroll bars. It does for a slider, which these are but for what they're called.
     var isSettable: Bool { (role == "separator" || role == "scrollbar") && num != nil }
 
-    /// Which way it goes. Cells are about twice as tall as they're wide.
-    var orientation: NSAccessibilityOrientation {
+    /// Which way it goes. If the program doesn't say, the shape does for some. Cells are
+    /// about twice as tall as they're wide.
+    var platformOrientation: NSAccessibilityOrientation {
+        if let orientation { return orientation == "vertical" ? .vertical : .horizontal }
         guard ["separator", "scrollbar", "slider"].contains(role), let bounds, bounds.count == 4 else { return .unknown }
         return bounds[3] * 2 > bounds[2] ? .vertical : .horizontal
     }

@@ -203,7 +203,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
     override func accessibilityMinValue() -> Any? { node.min.map(NSNumber.init(value:)) }
     override func accessibilityMaxValue() -> Any? { node.max.map(NSNumber.init(value:)) }
 
-    override func accessibilityOrientation() -> NSAccessibilityOrientation { node.orientation }
+    override func accessibilityOrientation() -> NSAccessibilityOrientation { node.platformOrientation }
 
     /// How a number should be read out, such as "3 of 10 files". Without this,
     /// VoiceOver turns a number with a minimum and a maximum into a percentage:
@@ -480,7 +480,7 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
              #selector(accessibilityPerformShowAlternateUI),
              #selector(accessibilityPerformShowDefaultUI):
             return false
-        case #selector(accessibilityOrientation): return node.orientation != .unknown
+        case #selector(accessibilityOrientation): return node.platformOrientation != .unknown
         case #selector(setAccessibilityValue(_:)): return accepts("set_value")
         case #selector(setAccessibilitySelectedTextRange(_:)): return accepts("set_selection")
         case #selector(setAccessibilityExpanded(_:)), #selector(setAccessibilityDisclosed(_:)):

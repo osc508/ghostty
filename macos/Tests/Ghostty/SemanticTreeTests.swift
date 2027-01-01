@@ -64,7 +64,7 @@ struct SemanticTreeTests {
 
     /// Every field is sent, as `Tree.jsonStringify` does.
     func node(_ id: Int, _ role: String, _ fields: [String: Any] = [:]) -> [String: Any] {
-        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed", "has_popup",
+        let absent = ["label", "value", "description", "placeholder", "selected", "checked", "expanded", "pressed", "has_popup", "orientation",
                       "num", "min", "max", "step", "pos", "size", "level", "rows", "cols", "row", "col", "live",
                       "active", "sel", "bounds", "lang"]
         let off = ["busy", "disabled", "required", "invalid", "protected", "multiline",
@@ -1538,6 +1538,21 @@ struct SemanticTreeTests {
             #expect(bar.accessibilityRole() == name && bar.accessibilityValueDescription() == nil)
         }
         #expect(try !show("button", [0, 5, 20, 1], [:]).isAccessibilitySelectorAllowed(orientation))
+    }
+
+    /// It tells people which arrow keys to press.
+    @Test func whatTheProgramSaysAboutOrientationComesFirst() throws {
+        let orientation = #selector(NSAccessibilityElement.accessibilityOrientation)
+        for (role, fields, want) in [
+            ("slider", ["orientation": "vertical"], .vertical), ("slider", ["orientation": "vertical", "bounds": [0, 0, 20, 1]], .vertical),
+            ("slider", ["orientation": "horizontal", "bounds": [0, 0, 1, 9]], .horizontal), ("slider", ["bounds": [0, 0, 20, 1]], .horizontal),
+            ("tablist", ["orientation": "vertical"], .vertical), ("listbox", ["orientation": "horizontal"], .horizontal),
+            ("slider", [:], .unknown), ("tablist", ["bounds": [0, 0, 9, 9]], .unknown),
+        ] as [(String, [String: Any], NSAccessibilityOrientation)] {
+            try show([node(1, "group", ["children": [2]]), node(2, role, fields)])
+            #expect(try element(2).accessibilityOrientation() == want)
+            #expect(try element(2).isAccessibilitySelectorAllowed(orientation) == (want != .unknown))
+        }
     }
 
     @Test func textOffsetsAreConverted() throws {

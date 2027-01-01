@@ -1491,6 +1491,12 @@ pub const SemanticNode = extern struct {
         setString(acc, .description, description);
         setString(acc, .placeholder, node.placeholder);
         setBool(acc, .has_popup, node.has_popup != null);
+        // Only if the program says it. Orca says "horizontal slider" for one
+        // that is, and the usual way isn't worth a word.
+        if (node.orientation) |v| setEnum(acc, .orientation, @backingInt(@as(gtk.Orientation, switch (v) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        }))) else acc.resetProperty(.orientation);
         setBool(acc, .multi_line, node.multiline);
         setBool(acc, .multi_selectable, node.multiselectable);
         setBool(acc, .read_only, node.readonly);
@@ -2479,6 +2485,11 @@ fn setInt(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, v: c_int) void {
     value.setInt(v);
     var props = [_]gtk.AccessibleProperty{prop};
     acc.updatePropertyValue(1, &props, @ptrCast(&value));
+}
+
+/// See setEnumState for why this isn't passed as a GValue.
+fn setEnum(acc: *gtk.Accessible, prop: gtk.AccessibleProperty, v: c_int) void {
+    acc.updateProperty(prop, v, @as(c_int, -1));
 }
 
 /// GTK's numbers are signed, and programs can send any that isn't.

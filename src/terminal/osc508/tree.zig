@@ -58,6 +58,7 @@ pub const Live = enum { off, polite, assertive };
 
 /// What an element opens, such as a button that opens a menu.
 pub const HasPopup = enum { menu, listbox, tree, grid, dialog };
+pub const Orientation = enum { horizontal, vertical };
 
 pub const CustomAction = struct {
     id: u16,
@@ -163,6 +164,8 @@ pub const Node = struct {
     checked: ?Checked = null,
     expanded: ?bool = null,
     has_popup: ?HasPopup = null,
+    /// Which way it goes, if the program says so. Only on the roles that have one.
+    orientation: ?Orientation = null,
     pressed: ?bool = null,
     busy: bool = false,
     disabled: bool = false,
@@ -236,6 +239,7 @@ pub const Node = struct {
                 ?Checked => Checked.parse(v),
                 ?Live => if (string(v)) |s| std.meta.stringToEnum(Live, s) else null,
                 ?HasPopup => if (string(v)) |s| std.meta.stringToEnum(HasPopup, s) else null,
+                ?Orientation => if (string(v)) |s| std.meta.stringToEnum(Orientation, s) else null,
                 ?f64 => number(v),
                 ?u32 => ranged(u32, v, if (comptime std.mem.eql(u8, name, "pos") or
                     std.mem.eql(u8, name, "level") or
@@ -250,6 +254,13 @@ pub const Node = struct {
         if (node.checked == .mixed) for ([_][]const u8{ "radio", "menuitemradio", "switch" }) |role| {
             if (std.mem.eql(u8, node.role, role)) node.checked = .false;
         };
+        // On any other role it means nothing.
+        for ([_][]const u8{
+            "slider",    "tablist", "toolbar", "menubar", "separator",
+            "scrollbar", "listbox", "menu",    "tree",    "radiogroup",
+        }) |role| {
+            if (std.mem.eql(u8, node.role, role)) break;
+        } else node.orientation = null;
         return node;
     }
 
@@ -936,6 +947,23 @@ test "what an element opens" {
     // Anything else is ignored.
     try testing.expectEqual(null, tree.get(4).?.has_popup);
     try testing.expectEqual(null, tree.get(5).?.has_popup);
+}
+
+test "which way an element goes" {
+    var tree = try testApply(null,
+        \\{"full":true,"seq":1,"root":1,"focus":1,"name":"t","nodes":[
+        \\{"id":1,"role":"group","orientation":"vertical","children":[2,3,4,5,6]},
+        \\{"id":2,"role":"slider","orientation":"vertical"},
+        \\{"id":3,"role":"listbox","orientation":"horizontal"},
+        \\{"id":4,"role":"slider"},
+        \\{"id":5,"role":"tablist","orientation":"undefined"},
+        \\{"id":6,"role":"tablist","orientation":true}]}
+    );
+    defer tree.deinit();
+    try testing.expectEqual(.vertical, tree.get(2).?.orientation.?);
+    try testing.expectEqual(.horizontal, tree.get(3).?.orientation.?);
+    // Without the field, with one that is wrong, and on a role that has none.
+    for ([_]u32{ 1, 4, 5, 6 }) |id| try testing.expectEqual(null, tree.get(id).?.orientation);
 }
 
 test "only a check box can be partly checked" {
