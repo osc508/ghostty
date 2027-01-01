@@ -1638,8 +1638,8 @@ class SemanticTreePresenter {
         // moved to comes last, to cut that off.
         if isChanged { post(element, .valueChanged, nil) }
         post(element, .selectedTextChanged, nil)
-        // A space is what it says for an empty line.
-        say(isBlank ? " " : line)
+        // It makes no sound for a space.
+        say(isBlank ? SemanticWords.blank : line)
     }
 
     private func isEqual(_ a: Any?, _ b: Any?) -> Bool {
@@ -1987,6 +1987,7 @@ class SemanticTreePresenter {
 enum SemanticWords {
     private static let general = words(in: "SCRGeneral")
     static let invalid = general["invalidStatusGeneral"] ?? "invalid data"
+    static let blank = state("blank")
     static let busy = words(in: "SCRBusyIndicator")["busy"] ?? "busy"
 
     static func state(_ english: String) -> String { general[english] ?? english }

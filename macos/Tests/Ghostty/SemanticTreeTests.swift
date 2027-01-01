@@ -1699,22 +1699,30 @@ struct SemanticTreeTests {
 
     @Test func emptyLinesAreSaid() throws {
         let events = textEvents()
+        let blank = "\"\(SemanticWords.blank)\""
+        #expect(SemanticWords.blank.contains { $0.isLetter })
         presenter.keyPressed(125)
         // Line 3 is empty and line 5 only has spaces.
         let text = "row 1\nrow 2\n\nrow 4\n   \nrow 6\n"
         try showText(text, 6)
         _ = events()
         try showText(text, 12)
-        #expect(events() == ["caret", "\" \""])
+        #expect(events() == ["caret", blank])
         try showText(text, 13)
         #expect(events() == ["caret 4 3"])
         try showText(text, 19)
-        #expect(events() == ["caret", "\" \""])
+        #expect(events() == ["caret", blank])
         // An empty line scrolls in.
         try showText("row 0\nrow 1\nrow 2\n", 12)
         _ = events()
         try showText("row 1\nrow 2\n\n", 12)
-        #expect(events() == ["value", "caret", "\" \""])
+        #expect(events() == ["value", "caret", blank])
+        // It's the same after a letter.
+        presenter.keyPressed(38)
+        try showText(text, 6)
+        _ = events()
+        try showText(text, 12)
+        #expect(events() == ["caret", blank])
     }
 
     @Test func aNewLineAtTheBottomIsNotAMove() throws {
