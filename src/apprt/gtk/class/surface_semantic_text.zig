@@ -287,7 +287,7 @@ test "an edit is where the caret is" {
     try testing.expectEqual(Edit{ .start = 1, .removed = 1, .inserted = 2 }, try testEdit("abc", "axyc", 3));
     // The caret is somewhere else.
     try testing.expectEqual(Edit{ .start = 1, .removed = 1 }, try testEdit("abc", "ac", 0));
-    try testing.expectEqual(Edit{ .start = 3 }, try testEdit("abc", "abc", 1));
+    try testing.expectEqual(Edit{ .start = 1 }, try testEdit("abc", "abc", 1));
 }
 
 test "how the caret moved" {

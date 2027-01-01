@@ -64,6 +64,10 @@ live: std.AutoHashMapUnmanaged(u32, LiveText) = .empty,
 /// The name and description of the node that the user is at.
 name: ?Name = null,
 
+/// What the description of the focused node had as it got the focus, if it's a
+/// combo box that one can type in. Both texts are owned.
+entered: ?Entered = null,
+
 /// The text of that node and the caret in it, if it has one.
 text: ?CaretText = null,
 
@@ -115,6 +119,17 @@ const LiveText = struct {
 /// Longer ago than anything that's waited for, and still far enough from the
 /// end of the range to add to.
 const never: i64 = -std.time.us_per_day;
+
+const Entered = struct {
+    text: []const u8,
+    /// What came after it
+    description: []const u8,
+
+    fn deinit(self: Entered, alloc: Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.description);
+    }
+};
 
 /// All texts are owned.
 const Name = struct {
@@ -168,6 +183,8 @@ fn dropAll(self: *Presenter, alloc: Allocator) void {
     self.left = null;
     self.clearLive(alloc);
     self.clearName(alloc);
+    if (self.entered) |entered| entered.deinit(alloc);
+    self.entered = null;
     self.clearText(alloc);
     self.move = .none;
     self.headers.deinit(alloc);
@@ -467,6 +484,12 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         self.headers.deinit(alloc);
     }
 
+    const leaving_box = if (leaving) |f| try self.describedText(alloc, tmp, by_id.get(f.private().id).?, &by_id, false) else "";
+    const focus_box = if (self.focus_id) |id| box: {
+        const entering = if (self.focused) |f| f.private().id != id else true;
+        break :box try self.describedText(alloc, tmp, by_id.get(id).?, &by_id, entering);
+    } else "";
+
     // Link the nodes up and bring their attributes up to date.
     var it = self.nodes.iterator();
     while (it.next()) |entry| {
@@ -502,7 +525,16 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
             try withHeaders(
                 tmp,
                 if (obj == leaving) leaving_text else self.headers.textFor(node.id),
-                try platformDescription(tmp, node, &by_id),
+                try withText(
+                    tmp,
+                    if (obj == leaving)
+                        leaving_box
+                    else if (node.id == self.focus_id)
+                        focus_box
+                    else
+                        try comboBoxText(tmp, node, &by_id),
+                    try platformDescription(tmp, node, &by_id),
+                ),
             ),
             try platformText(tmp, node),
             setSize(node, &by_id),
@@ -558,10 +590,15 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     self.focus_checked = checked;
     self.focus_expanded = expanded;
     self.updateFocus(surface);
-    if (leaving) |obj| if (leaving_text.len > 0) {
+    if (leaving) |obj| {
         const node = by_id.get(obj.private().id).?;
-        setString(obj.as(gtk.Accessible), .description, try platformDescription(tmp, node, &by_id));
-    };
+        const text = try comboBoxText(tmp, node, &by_id);
+        if (leaving_text.len > 0 or !eql(leaving_box, text)) setString(
+            obj.as(gtk.Accessible),
+            .description,
+            try withText(tmp, text, try platformDescription(tmp, node, &by_id)),
+        );
+    }
     try self.findMoved(alloc, tmp, focus_node);
     try self.presentMove(tmp, surface);
     try self.presentName(alloc, tmp, surface, s, &by_id, focus_node);
@@ -583,6 +620,35 @@ fn focusTarget(
         if (shown.contains(active)) return active;
     };
     return node.id;
+}
+
+/// The text that the description of the focused node starts with, if that's a
+/// combo box. Orca reads it as the box gets the focus. After that every change
+/// of the description would be said over the echo of what the user types. So
+/// there's none from the first change on, unless that would have Orca say the
+/// rest: then the old one stays.
+fn describedText(
+    self: *Presenter,
+    alloc: Allocator,
+    tmp: Allocator,
+    node: *const osc508.Node,
+    by_id: *const Nodes,
+    entering: bool,
+) Allocator.Error![]const u8 {
+    const now = try comboBoxText(tmp, node, by_id);
+    const own = try platformDescription(tmp, node, by_id) orelse "";
+    const text = if (entering) now else if (self.entered) |old|
+        (if (eql(own, old.description) and (own.len > 0 or eql(now, old.text))) try tmp.dupe(u8, old.text) else "")
+    else
+        "";
+    const new: Entered = new: {
+        const owned = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned);
+        break :new .{ .text = owned, .description = try alloc.dupe(u8, own) };
+    };
+    if (self.entered) |old| old.deinit(alloc);
+    self.entered = new;
+    return text;
 }
 
 /// Only the node of a focused surface has the focus.
@@ -1271,6 +1337,23 @@ fn platformDescription(alloc: Allocator, node: *const osc508.Node, by_id: *const
     const text = own orelse "";
     if (text.len == 0) return value;
     return try std.mem.concat(alloc, u8, &.{ value, ", ", text });
+}
+
+/// The text of a combo box that one can type in. Orca takes the name of a combo
+/// box for its value if it has one, and so never says the text.
+fn comboBoxText(alloc: Allocator, node: *const osc508.Node, by_id: *const Nodes) Allocator.Error![]const u8 {
+    if (!eql(node.role, "combobox") or !isTextField(node) or node.protected or node.num != null) return "";
+    const label = try labelOf(alloc, node, by_id) orelse return "";
+    const text = node.value orelse return "";
+    return if (label.len == 0 or eql(label, text)) "" else text;
+}
+
+/// The description with such a text ahead of it.
+fn withText(alloc: Allocator, text: []const u8, description: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (text.len == 0) return description;
+    const rest = description orelse "";
+    if (rest.len == 0) return text;
+    return try std.mem.concat(alloc, u8, &.{ text, ", ", rest });
 }
 
 /// GTK has no way to tell AT-SPI which headers a table cell has, so those that
@@ -2774,6 +2857,41 @@ test "the text of a heading, a note and an image has its label" {
     for ([_][]const u8{ "button", "code", "document" }) |role| {
         const node: osc508.Node = .{ .id = 1, .role = role, .label = "Install" };
         try testing.expectEqualStrings("", try platformText(alloc, &node));
+    }
+}
+
+test "the text of a combo box is in its description as it gets the focus" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const none: Nodes = .empty;
+    var node: osc508.Node = .{ .id = 1, .role = "combobox", .label = "Color", .value = "Red" };
+    try testing.expectEqualStrings("Red", try comboBoxText(tmp, &node, &none));
+    for ([_]osc508.Node{
+        .{ .id = 1, .role = "combobox", .label = "Color", .value = "Red", .readonly = true },
+        .{ .id = 1, .role = "combobox", .label = "Red", .value = "Red" },
+        .{ .id = 1, .role = "combobox", .value = "Red" },
+        .{ .id = 1, .role = "textbox", .label = "Color", .value = "Red" },
+    }) |other| try testing.expectEqualStrings("", try comboBoxText(tmp, &other, &none));
+
+    var presenter: Presenter = .{};
+    defer if (presenter.entered) |e| e.deinit(testing.allocator);
+    const Step = struct { []const u8, ?[]const u8, bool, []const u8 };
+    for ([_]Step{
+        .{ "Red", null, true, "Red" },
+        .{ "Red", null, false, "Red" },
+        // Gone as the user types, and it doesn't come back.
+        .{ "Redd", null, false, "" },
+        .{ "Red", null, false, "" },
+        .{ "Redd", null, true, "Redd" },
+        // Without it, Orca would say the rest again.
+        .{ "Red", "For the walls", true, "Red" },
+        .{ "Redd", "For the walls", false, "Red" },
+        .{ "Redd", "Unknown", false, "" },
+    }) |step| {
+        node.value = step[0];
+        node.description = step[1];
+        try testing.expectEqualStrings(step[3], try presenter.describedText(testing.allocator, tmp, &node, &none, step[2]));
     }
 }
 
