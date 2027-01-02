@@ -1242,11 +1242,14 @@ class SemanticTreePresenter {
     /// This isn't cut off at the edge of the surface, where it would be empty.
     private func frameOutOfView(_ place: PlaceOutOfView, atEdge: Bool = false, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
         let top = snapshot?.tree.region.map { grid.cursorRow - $0.above } ?? 0
-        let size = view.convertFromBacking(NSSize(width: Double(place.cols) * grid.cellWidth, height: grid.cellHeight))
-        let origin = view.convertFromBacking(NSSize(
-            width: grid.x + Double(place.col) * grid.cellWidth, height: grid.y + Double((atEdge ? place.edge : place.row) + top) * grid.cellHeight))
-        let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
-        return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
+        // A size loses its minus sign when it's converted, so rows above the surface are
+        // counted after that.
+        let cell = view.convertFromBacking(NSSize(width: grid.cellWidth, height: grid.cellHeight))
+        let start = view.convertFromBacking(NSSize(width: grid.x, height: grid.y))
+        let size = NSSize(width: Double(place.cols) * cell.width, height: cell.height)
+        let origin = NSPoint(x: start.width + Double(place.col) * cell.width, y: start.height + Double((atEdge ? place.edge : place.row) + top) * cell.height)
+        let y = view.isFlipped ? origin.y : view.bounds.height - origin.y - size.height
+        return NSRect(x: origin.x, y: y, width: size.width, height: size.height)
     }
 
     /// The nearest node around this one that says where it is. A table's row often

@@ -1659,13 +1659,14 @@ struct SemanticTreeTests {
         func text(_ id: Int, _ bounds: [Int]? = nil) -> [String: Any] {
             node(id, "text", ["label": "Line \(id)"].merging(bounds.map { ["bounds": $0] } ?? ["actions": ["scroll_into_view"]]) { $1 })
         }
-        let view = [2, 3, 40, 4]
+        // It's near the top of the window, so that some are above that too.
+        let view = [2, 1, 40, 4]
         func show(_ shown: [Int: [Int]]) throws {
             try self.show([node(1, "region", ["children": [2, 3], "bounds": view]),
                            node(2, "group", ["children": [4, 5]]), node(3, "group", ["children": [6, 7, 8, 9, 10], "bounds": view])]
                 + (4...10).map { text($0, shown[$0]) })
         }
-        try show([7: [4, 3, 30, 1], 8: [4, 5, 30, 1]])
+        try show([7: [4, 1, 30, 1], 8: [4, 3, 30, 1]])
         func frames(_ ids: ClosedRange<UInt32>) throws -> [NSRect] { try ids.map { try element($0).accessibilityFrame() } }
         let all = try frames(4...10)
         // Each is below the one before it, and the same height and width as a row on the screen.
@@ -1684,12 +1685,12 @@ struct SemanticTreeTests {
         program.time += 2
         #expect(reached.accessibilityFrame() == all[1])
         // They move along when it scrolls. VoiceOver is told to look again, once.
-        try show([4: [4, 3, 30, 1], 5: [4, 5, 30, 1]])
+        try show([4: [4, 1, 30, 1], 5: [4, 3, 30, 1]])
         #expect(program.posted.filter { $0.1 == .layoutChanged }.count == 1 && posted(.moved, on: reached) && program.announced.isEmpty)
         let scrolled = try frames(4...10)
         #expect(zip(scrolled, scrolled.dropFirst()).allSatisfy { $0.minY >= $1.maxY })
         // Without the action there's no way to get there, and it has no place.
-        try self.show([node(1, "region", ["children": [2, 3], "bounds": view]), node(2, "text", ["label": "Far"]), text(3, [4, 3, 30, 1])])
+        try self.show([node(1, "region", ["children": [2, 3], "bounds": view]), node(2, "text", ["label": "Far"]), text(3, [4, 1, 30, 1])])
         #expect(try element(2).accessibilityFrame() == element(1).accessibilityFrame())
     }
 
