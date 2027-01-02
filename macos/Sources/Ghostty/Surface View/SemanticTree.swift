@@ -876,6 +876,8 @@ class SemanticTreePresenter {
     /// asked to show it.
     private weak var reached: SemanticTreeElement?
     private var scrolledToReached = false
+    /// What `placesOutOfView` found in this tree.
+    private var knownPlacesOutOfView: [UInt32: PlaceOutOfView]?
     /// Those that something asked about since the last update.
     private var tables: [UInt32: SemanticTable] = [:]
     /// The cell that has the focus, or had it last.
@@ -1167,13 +1169,73 @@ class SemanticTreePresenter {
             let top = snapshot.tree.region.map { grid.cursorRow - $0.above } ?? 0
             return localFrame(col: bounds[0], row: bounds[1] + top, cols: bounds[2], rows: bounds[3], grid: grid, in: view)
         }
+        if let place = placesOutOfView[node.id] { return frameOutOfView(place, grid: snapshot.grid, in: view) }
         let placed = children(of: node).filter { $0.node.bounds != nil }
         guard !placed.isEmpty else {
+            // A group that's out of view as a whole is where its contents are.
+            let places = children(of: node).compactMap { placesOutOfView[$0.node.id] }
+            if let first = places.first {
+                return places.dropFirst().reduce(frameOutOfView(first, grid: snapshot.grid, in: view)) {
+                    $0.union(frameOutOfView($1, grid: snapshot.grid, in: view))
+                }
+            }
             return boundsAround(node).map { localFrame(of: $0) } ?? view.bounds
         }
         // Those that are out of view aren't in the corner.
         let frames = placed.map { localFrame(of: $0.node) }.filter { !$0.isEmpty }
         return frames.dropFirst().reduce(frames.first ?? .zero) { $0.union($1) }
+    }
+
+    private struct PlaceOutOfView { let col: Int, row: Int, cols: Int }
+
+    /// Where the parts are that a program can scroll to but that aren't on the screen, as
+    /// it can't say that itself. Each gets a row of its own above or below the view, in
+    /// the order of the tree, as if the view went on. VoiceOver goes up and down by where
+    /// things are, and if all of them were in the same place, nothing would be above the
+    /// first one on the screen.
+    private var placesOutOfView: [UInt32: PlaceOutOfView] {
+        if let places = knownPlacesOutOfView { return places }
+        var places: [UInt32: PlaceOutOfView] = [:]
+        var leaves: [Ghostty.SemanticTree.Node] = [], seen: Set<UInt32> = []
+        func visit(_ node: Ghostty.SemanticTree.Node, in area: [Int]?) {
+            guard seen.insert(node.id).inserted else { return }
+            let area = node.bounds ?? area
+            let start = leaves.count
+            guard !node.children.isEmpty else { return leaves.append(node) }
+            children(of: node).forEach { visit($0.node, in: area) }
+            guard let area, area.count == 4 else { return }
+            // The next one on the screen for each, or the last one before it.
+            var next: Int?
+            for index in (start..<leaves.count).reversed() {
+                if leaves[index].bounds?.count == 4 { next = index; continue }
+                guard let on = next, needsPlace(leaves[index]) else { continue }
+                let bounds = leaves[on].bounds ?? area
+                places[leaves[index].id] = .init(col: bounds[0], row: area[1] - (on - index), cols: bounds[2])
+            }
+            var last: Int?
+            for index in start..<leaves.count {
+                if leaves[index].bounds?.count == 4 { last = index; continue }
+                guard let on = last, needsPlace(leaves[index]) else { continue }
+                let bounds = leaves[on].bounds ?? area
+                places[leaves[index].id] = .init(col: bounds[0], row: area[1] + area[3] - 1 + (index - on), cols: bounds[2])
+            }
+        }
+        func needsPlace(_ node: Ghostty.SemanticTree.Node) -> Bool {
+            node.bounds == nil && places[node.id] == nil && accepts("scroll_into_view", node)
+        }
+        if let root { visit(root.node, in: nil) }
+        knownPlacesOutOfView = places
+        return places
+    }
+
+    /// This isn't cut off at the edge of the surface, where it would be empty.
+    private func frameOutOfView(_ place: PlaceOutOfView, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
+        let top = snapshot?.tree.region.map { grid.cursorRow - $0.above } ?? 0
+        let size = view.convertFromBacking(NSSize(width: Double(place.cols) * grid.cellWidth, height: grid.cellHeight))
+        let origin = view.convertFromBacking(NSSize(
+            width: grid.x + Double(place.col) * grid.cellWidth, height: grid.y + Double(place.row + top) * grid.cellHeight))
+        let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
+        return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
     }
 
     /// The nearest node around this one that says where it is. A table's row often
@@ -1397,6 +1459,7 @@ class SemanticTreePresenter {
         }
 
         elements = [:]
+        knownPlacesOutOfView = nil
         tables = [:]
         cells = [:]
         for node in snapshot?.tree.nodes ?? [] {

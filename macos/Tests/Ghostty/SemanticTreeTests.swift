@@ -1654,6 +1654,36 @@ struct SemanticTreeTests {
         #expect(program.performed.count == 2)
     }
 
+    /// VoiceOver goes up and down by where things are.
+    @Test func textOutOfViewIsAboveOrBelowTheView() throws {
+        func text(_ id: Int, _ bounds: [Int]? = nil) -> [String: Any] {
+            node(id, "text", ["label": "Line \(id)"].merging(bounds.map { ["bounds": $0] } ?? ["actions": ["scroll_into_view"]]) { $1 })
+        }
+        let view = [2, 3, 40, 4]
+        func show(_ shown: [Int: [Int]]) throws {
+            try self.show([node(1, "region", ["children": [2, 3], "bounds": view]),
+                           node(2, "group", ["children": [4, 5]]), node(3, "group", ["children": [6, 7, 8, 9, 10], "bounds": view])]
+                + (4...10).map { text($0, shown[$0]) })
+        }
+        try show([7: [4, 3, 30, 1], 8: [4, 5, 30, 1]])
+        func frames(_ ids: ClosedRange<UInt32>) throws -> [NSRect] { try ids.map { try element($0).accessibilityFrame() } }
+        let all = try frames(4...10)
+        // Each is below the one before it, and the same height and width as a row on the screen.
+        #expect(zip(all, all.dropFirst()).allSatisfy { $0.minY >= $1.maxY })
+        #expect(all.allSatisfy { $0.size == all[3].size && $0.minX == all[3].minX })
+        let area = try element(3).accessibilityFrame()
+        #expect(all[2].minY == area.maxY && all[5].maxY == area.minY)
+        // The group that's out of view is around its two, and above the other one.
+        #expect(try element(2).accessibilityFrame() == all[0].union(all[1]))
+        // They move along when it scrolls.
+        try show([4: [4, 3, 30, 1], 5: [4, 5, 30, 1]])
+        let scrolled = try frames(4...10)
+        #expect(zip(scrolled, scrolled.dropFirst()).allSatisfy { $0.minY >= $1.maxY })
+        // Without the action there's no way to get there, and it has no place.
+        try self.show([node(1, "region", ["children": [2, 3], "bounds": view]), node(2, "text", ["label": "Far"]), text(3, [4, 3, 30, 1])])
+        #expect(try element(2).accessibilityFrame() == element(1).accessibilityFrame())
+    }
+
     @Test func textOutOfViewOffersToScrollThere() throws {
         try show([node(1, "region", ["children": [2, 3, 4]]),
                   node(2, "text", ["label": "Above", "actions": ["scroll_into_view"]]), node(3, "text", ["label": "Shown"]),
