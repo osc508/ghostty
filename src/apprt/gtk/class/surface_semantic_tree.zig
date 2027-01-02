@@ -2631,7 +2631,12 @@ fn setNodesRelation(acc: *gtk.Accessible, rel: gtk.AccessibleRelation, nodes: []
     var value = std.mem.zeroes(gobject.Value);
     _ = value.init(gtk.AccessibleList.getGObjectType());
     defer value.unset();
-    value.takeBoxed(gtk.AccessibleList.newFromArray(nodes.ptr, nodes.len));
+    // Not gtk_accessible_list_new_from_array: a mistake in its check makes it
+    // return null for any list that has something in it, and GTK crashes on that.
+    var list: ?*glib.List = null;
+    defer if (list) |l| l.free();
+    for (nodes) |node| list = glib.List.append(list, node);
+    value.takeBoxed(gtk.AccessibleList.newFromList(list.?));
     var rels = [_]gtk.AccessibleRelation{rel};
     acc.updateRelationValue(1, &rels, @ptrCast(&value));
 }
