@@ -872,6 +872,10 @@ class SemanticTreePresenter {
     private let source: Source
     private(set) var snapshot: Ghostty.SemanticTree?
     private var elements: [UInt32: SemanticTreeElement] = [:]
+    /// The element that VoiceOver's cursor got to last, and whether the program was
+    /// asked to show it.
+    private weak var reached: SemanticTreeElement?
+    private var scrolledToReached = false
     /// Those that something asked about since the last update.
     private var tables: [UInt32: SemanticTable] = [:]
     /// The cell that has the focus, or had it last.
@@ -1348,6 +1352,16 @@ class SemanticTreePresenter {
         return source.perform(node.id, json)
     }
 
+    /// VoiceOver's cursor got to an element, which may be out of view in something that
+    /// scrolls. The program is asked once to show it: scrolling sends a new tree, and
+    /// VoiceOver may then set the focus on the same element again. Nor does a program that
+    /// scrolls on by itself, or a user who does, get pulled back.
+    func cursorReached(_ element: SemanticTreeElement) {
+        guard element !== reached else { return }
+        reached = element
+        scrolledToReached = accepts("scroll_into_view", element.node) && perform("scroll_into_view", on: element.node)
+    }
+
     // MARK: Updates
 
     /// The tree changed, or there's something to announce. Programs can update
@@ -1558,6 +1572,10 @@ class SemanticTreePresenter {
             if element === focused, element === oldFocus, let old = before.bounds, let new = now.bounds, old != new {
                 post(element, .moved, nil)
                 if old.dropFirst(2) != new.dropFirst(2) { post(element, .resized, nil) }
+            } else if element === reached, scrolledToReached, before.bounds != now.bounds {
+                // It may not have had a place before.
+                post(element, .moved, nil)
+                post(element, .resized, nil)
             }
             if before.invalid != now.invalid { post(element, .invalidStatusChanged, nil) }
             if before.busy != now.busy { post(element, .elementBusyChanged, nil) }

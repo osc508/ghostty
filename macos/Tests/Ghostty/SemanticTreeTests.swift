@@ -1613,6 +1613,64 @@ struct SemanticTreeTests {
         #expect(!button.accessibilityPerformPress() && button.accessibilityCustomActions() == nil)
     }
 
+    /// VoiceOver's cursor can get to text that's scrolled out of view.
+    @Test func whatTheCursorGetsToIsScrolledIntoView() throws {
+        func show(_ shown: ClosedRange<Int>, _ more: [String: Any] = [:]) throws {
+            try self.show([node(1, "region", ["children": [2, 3, 4, 5]])] + (2...4).map { id in
+                node(id, "text", ["label": "Line \(id)"].merging(shown.contains(id) ? ["bounds": [0, id - shown.lowerBound, 10, 1]] : ["actions": ["scroll_into_view"]]) { $1 })
+            } + [node(5, "textbox", ["label": "Message", "actions": ["focus", "set_value"]].merging(more) { $1 })], focus: 5)
+        }
+        let scroll = #"{"do":"scroll_into_view"}"#
+        try show(3...4)
+        let (above, shown, field) = (try element(2), try element(3), try element(5))
+        // What's in view stays where it is, and nothing gets the program's focus.
+        field.setAccessibilityFocused(true)
+        shown.setAccessibilityFocused(true)
+        #expect(program.performed.isEmpty)
+        above.setAccessibilityFocused(false)
+        #expect(program.performed.isEmpty)
+        above.setAccessibilityFocused(true)
+        #expect(program.performed.map(\.0) == [2] && program.performed.map(\.1) == [scroll])
+        // VoiceOver may come to the same element again before and after the new tree.
+        above.setAccessibilityFocused(true)
+        try show(2...3)
+        #expect(try element(2) === above && posted(.moved, on: above) && !posted(.moved, on: shown))
+        #expect(!posted(.focusedUIElementChanged, on: above))
+        above.setAccessibilityFocused(true)
+        // The user scrolls on by themselves, which doesn't move the cursor.
+        try show(3...4)
+        above.setAccessibilityFocused(true)
+        #expect(program.performed.count == 1)
+        // Another visit is another landing.
+        shown.setAccessibilityFocused(true)
+        above.setAccessibilityFocused(true)
+        #expect(program.performed.map(\.1) == [scroll, scroll])
+
+        // Nothing is sent to a program that takes no actions.
+        program.accepts = #"{"numeric":false,"text":false}"#
+        try show(3...4)
+        shown.setAccessibilityFocused(true)
+        above.setAccessibilityFocused(true)
+        #expect(program.performed.count == 2)
+    }
+
+    @Test func textOutOfViewOffersToScrollThere() throws {
+        try show([node(1, "region", ["children": [2, 3, 4]]),
+                  node(2, "text", ["label": "Above", "actions": ["scroll_into_view"]]), node(3, "text", ["label": "Shown"]),
+                  node(4, "button", ["label": "Run", "actions": ["click", "scroll_into_view"]])])
+        let names = #selector(NSObject.accessibilityActionNames)
+        let above = try element(2)
+        #expect(above.responds(to: names) && above.accessibilityActionNames().map(\.rawValue) == ["AXScrollToVisible"])
+        // A button would lose its press, and its cursor scrolls there anyway.
+        #expect(try !element(3).responds(to: names) && !element(4).responds(to: names))
+        above.accessibilityPerformAction(.init(rawValue: "AXScrollToVisible"))
+        #expect(program.performed.map(\.1) == [#"{"do":"scroll_into_view"}"#])
+        above.accessibilityPerformAction(.press)
+        #expect(program.performed.count == 1)
+        try element(4).setAccessibilityFocused(true)
+        #expect(program.performed.map(\.0) == [2, 4] && program.performed.last?.1 == #"{"do":"scroll_into_view"}"#)
+    }
+
     @Test func pressingWhatOnlyTakesTheFocusFocusesIt() throws {
         try show([node(1, "group", ["children": [2, 3]]),
                   node(2, "textbox", ["label": "Name", "actions": ["focus"]]), node(3, "textbox", ["label": "City"])])

@@ -188,6 +188,28 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return states
     }
 
+    /// Browsers offer this on everything that can be scrolled to. AppKit only knows it by
+    /// the old way to list actions, which NSAccessibilityElement doesn't have. An element
+    /// that has that loses all its other actions, so it's only for those without any, such
+    /// as text. VoiceOver's cursor scrolls to the others too.
+    private static let scrollToVisible = NSAccessibility.Action(rawValue: "AXScrollToVisible")
+
+    override func responds(to selector: Selector!) -> Bool {
+        switch selector {
+        case #selector(accessibilityActionNames), #selector(accessibilityPerformAction(_:)), #selector(accessibilityActionDescription(_:)):
+            return accepts("scroll_into_view") && node.actions.allSatisfy { $0 == "scroll_into_view" } && node.customActions.isEmpty
+        default: return super.responds(to: selector)
+        }
+    }
+
+    override func accessibilityActionNames() -> [NSAccessibility.Action] { [Self.scrollToVisible] }
+    override func accessibilityActionDescription(_ action: NSAccessibility.Action) -> String? { "scroll to visible" }
+
+    override func accessibilityPerformAction(_ action: NSAccessibility.Action) {
+        guard action == Self.scrollToVisible else { return }
+        _ = perform("scroll_into_view")
+    }
+
     override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
         super.accessibilityAttributeNames() + position.keys + mark.keys + states.keys
     }
@@ -251,9 +273,11 @@ class SemanticTreeElement: NSAccessibilityElement, AXCustomContentProvider {
         return presenter.surfaceIsFocused && presenter.focused === self
     }
 
-    /// VoiceOver does this as its cursor moves, which mustn't change anything
-    /// in the program. All it means is that the user is in this surface.
+    /// VoiceOver does this as its cursor moves, which mustn't click anything in the
+    /// program or move its focus. All it means is that the user is in this surface, and
+    /// that what they're reading should be on the screen.
     override func setAccessibilityFocused(_ focused: Bool) {
+        if focused { presenter?.cursorReached(self) }
         guard focused, let view = presenter?.view, view.window?.firstResponder !== view else { return }
         view.window?.makeFirstResponder(view)
     }
