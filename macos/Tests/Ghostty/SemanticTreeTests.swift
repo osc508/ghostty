@@ -1675,8 +1675,17 @@ struct SemanticTreeTests {
         #expect(all[2].minY == area.maxY && all[5].maxY == area.minY)
         // The group that's out of view is around its two, and above the other one.
         #expect(try element(2).accessibilityFrame() == all[0].union(all[1]))
-        // They move along when it scrolls.
+        // VoiceOver draws its outline before the program has scrolled, so what its cursor gets
+        // to is at the edge that it comes in at. That's not for long if nothing happens.
+        let reached = try element(5)
+        reached.setAccessibilityFocused(true)
+        #expect(reached.accessibilityFrame() == NSRect(x: all[1].minX, y: area.maxY - all[1].height, width: all[1].width, height: all[1].height))
+        #expect(try element(4).accessibilityFrame() == all[0] && element(6).accessibilityFrame() == all[2])
+        program.time += 2
+        #expect(reached.accessibilityFrame() == all[1])
+        // They move along when it scrolls. VoiceOver is told to look again, once.
         try show([4: [4, 3, 30, 1], 5: [4, 5, 30, 1]])
+        #expect(program.posted.filter { $0.1 == .layoutChanged }.count == 1 && posted(.moved, on: reached) && program.announced.isEmpty)
         let scrolled = try frames(4...10)
         #expect(zip(scrolled, scrolled.dropFirst()).allSatisfy { $0.minY >= $1.maxY })
         // Without the action there's no way to get there, and it has no place.

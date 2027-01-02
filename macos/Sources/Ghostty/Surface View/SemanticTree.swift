@@ -876,6 +876,7 @@ class SemanticTreePresenter {
     /// asked to show it.
     private weak var reached: SemanticTreeElement?
     private var scrolledToReached = false
+    private var reachedAt = -TimeInterval.infinity
     /// What `placesOutOfView` found in this tree.
     private var knownPlacesOutOfView: [UInt32: PlaceOutOfView]?
     /// Those that something asked about since the last update.
@@ -1169,7 +1170,12 @@ class SemanticTreePresenter {
             let top = snapshot.tree.region.map { grid.cursorRow - $0.above } ?? 0
             return localFrame(col: bounds[0], row: bounds[1] + top, cols: bounds[2], rows: bounds[3], grid: grid, in: view)
         }
-        if let place = placesOutOfView[node.id] { return frameOutOfView(place, grid: snapshot.grid, in: view) }
+        if let place = placesOutOfView[node.id] {
+            // VoiceOver draws its outline as soon as its cursor gets there, before the program
+            // has scrolled, so this is already where the program is about to put it.
+            let isComing = scrolledToReached && reached?.node.id == node.id && now() - reachedAt < 1
+            return frameOutOfView(place, atEdge: isComing, grid: snapshot.grid, in: view)
+        }
         let placed = children(of: node).filter { $0.node.bounds != nil }
         guard !placed.isEmpty else {
             // A group that's out of view as a whole is where its contents are.
@@ -1186,7 +1192,11 @@ class SemanticTreePresenter {
         return frames.dropFirst().reduce(frames.first ?? .zero) { $0.union($1) }
     }
 
-    private struct PlaceOutOfView { let col: Int, row: Int, cols: Int }
+    private struct PlaceOutOfView {
+        let col: Int, row: Int, cols: Int
+        /// The row at the edge of the view that it comes in at.
+        let edge: Int
+    }
 
     /// Where the parts are that a program can scroll to but that aren't on the screen, as
     /// it can't say that itself. Each gets a row of its own above or below the view, in
@@ -1210,14 +1220,15 @@ class SemanticTreePresenter {
                 if leaves[index].bounds?.count == 4 { next = index; continue }
                 guard let on = next, needsPlace(leaves[index]) else { continue }
                 let bounds = leaves[on].bounds ?? area
-                places[leaves[index].id] = .init(col: bounds[0], row: area[1] - (on - index), cols: bounds[2])
+                places[leaves[index].id] = .init(col: bounds[0], row: area[1] - (on - index), cols: bounds[2], edge: area[1])
             }
             var last: Int?
             for index in start..<leaves.count {
                 if leaves[index].bounds?.count == 4 { last = index; continue }
                 guard let on = last, needsPlace(leaves[index]) else { continue }
                 let bounds = leaves[on].bounds ?? area
-                places[leaves[index].id] = .init(col: bounds[0], row: area[1] + area[3] - 1 + (index - on), cols: bounds[2])
+                places[leaves[index].id] = .init(col: bounds[0], row: area[1] + area[3] - 1 + (index - on), cols: bounds[2],
+                                                edge: area[1] + area[3] - 1)
             }
         }
         func needsPlace(_ node: Ghostty.SemanticTree.Node) -> Bool {
@@ -1229,11 +1240,11 @@ class SemanticTreePresenter {
     }
 
     /// This isn't cut off at the edge of the surface, where it would be empty.
-    private func frameOutOfView(_ place: PlaceOutOfView, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
+    private func frameOutOfView(_ place: PlaceOutOfView, atEdge: Bool = false, grid: Ghostty.SemanticTree.Grid, in view: NSView) -> NSRect {
         let top = snapshot?.tree.region.map { grid.cursorRow - $0.above } ?? 0
         let size = view.convertFromBacking(NSSize(width: Double(place.cols) * grid.cellWidth, height: grid.cellHeight))
         let origin = view.convertFromBacking(NSSize(
-            width: grid.x + Double(place.col) * grid.cellWidth, height: grid.y + Double(place.row + top) * grid.cellHeight))
+            width: grid.x + Double(place.col) * grid.cellWidth, height: grid.y + Double((atEdge ? place.edge : place.row) + top) * grid.cellHeight))
         let y = view.isFlipped ? origin.height : view.bounds.height - origin.height - size.height
         return NSRect(x: origin.width, y: y, width: size.width, height: size.height)
     }
@@ -1422,6 +1433,7 @@ class SemanticTreePresenter {
         guard element !== reached else { return }
         reached = element
         scrolledToReached = accepts("scroll_into_view", element.node) && perform("scroll_into_view", on: element.node)
+        reachedAt = now()
     }
 
     // MARK: Updates
@@ -1614,6 +1626,7 @@ class SemanticTreePresenter {
 
         let nodes = elements.mapValues { $0.node }
         var layoutChanged = old == nil || snapshot == nil || shown != oldShown
+        var scrolledIn: SemanticTreeElement?
         for (id, element) in oldElements where elements[id] !== element {
             post(element, .uiElementDestroyed, nil)
             layoutChanged = true
@@ -1639,6 +1652,7 @@ class SemanticTreePresenter {
                 // It may not have had a place before.
                 post(element, .moved, nil)
                 post(element, .resized, nil)
+                scrolledIn = element
             }
             if before.invalid != now.invalid { post(element, .invalidStatusChanged, nil) }
             if before.busy != now.busy { post(element, .elementBusyChanged, nil) }
@@ -1653,7 +1667,8 @@ class SemanticTreePresenter {
                 post(element, element.hasRows ? .selectedRowsChanged : .selectedChildrenChanged, nil)
             }
         }
-        if layoutChanged { post(view, .layoutChanged, nil) }
+        // VoiceOver looks again at where things are, and so where its outline goes.
+        if let scrolledIn { post(view, .layoutChanged, [.uiElements: [scrolledIn]]) } else if layoutChanged { post(view, .layoutChanged, nil) }
 
         let focus = focused
         if focus !== oldFocus, surfaceIsFocused {
