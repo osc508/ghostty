@@ -465,6 +465,8 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
         .{ .w = widget.getWidth(), .h = widget.getHeight() },
     );
     _ = try cells.frameOf(tmp, s.tree.root, cells.whole, &by_id, &shown, &frames);
+    const window_height = if (widget.getRoot()) |root| root.as(gtk.Widget).getHeight() else 0;
+    try cells.placeOutside(tmp, s.tree.root, window_height, &by_id, &shown, &frames);
 
     // A cell's headers are in its description before it has the focus, or a
     // screen reader wouldn't say them. What had the focus loses its own only
@@ -1133,7 +1135,81 @@ const Cells = struct {
         try frames.put(alloc, id, result);
         return result;
     }
+
+    /// Text that's scrolled out of view has no bounds either, and can be
+    /// scrolled to (§7.7). Each part gets a row of its own outside the window,
+    /// above or below it, in the order of the tree. With the place of what's
+    /// around it, Orca reads all of them as one long line on the screen.
+    fn placeOutside(
+        self: Cells,
+        alloc: Allocator,
+        root: u32,
+        window_height: c_int,
+        by_id: *const Nodes,
+        shown: *const Ids,
+        frames: *std.AutoHashMapUnmanaged(u32, Rect),
+    ) Allocator.Error!void {
+        var parts: Outside = .{};
+        try self.findOutside(alloc, root, true, &parts, window_height, by_id, shown, frames);
+    }
+
+    const Outside = struct {
+        above: std.ArrayList(u32) = .empty,
+        below: std.ArrayList(u32) = .empty,
+        /// Something in view came before.
+        seen: bool = false,
+    };
+
+    fn findOutside(
+        self: Cells,
+        alloc: Allocator,
+        id: u32,
+        is_root: bool,
+        parts: *Outside,
+        window_height: c_int,
+        by_id: *const Nodes,
+        shown: *const Ids,
+        frames: *std.AutoHashMapUnmanaged(u32, Rect),
+    ) Allocator.Error!void {
+        const node = by_id.get(id) orelse return;
+        if (!shown.contains(id)) return;
+        if (isScrolledOut(node, by_id))
+            try (if (parts.seen) &parts.below else &parts.above).append(alloc, id);
+
+        // The rows are as wide as the nearest thing around them that's on screen.
+        const own = is_root or node.bounds != null;
+        var inner: Outside = .{};
+        const into = if (own) &inner else parts;
+        for (node.children) |child|
+            try self.findOutside(alloc, child, false, into, window_height, by_id, shown, frames);
+        if (!own) return;
+        parts.seen = true;
+
+        const around = frames.get(id) orelse return;
+        const line: c_int = @intFromFloat(std.math.clamp(@ceil(self.height), 1, 10_000));
+        const away = @max(self.whole.h, window_height);
+        const before: c_int = @intCast(inner.above.items.len);
+        for (inner.above.items, 0..) |part, i| try frames.put(alloc, part, .{
+            .x = around.x,
+            .y = -away -| line *| (before - @as(c_int, @intCast(i))),
+            .w = around.w,
+            .h = line,
+        });
+        for (inner.below.items, 0..) |part, i| try frames.put(alloc, part, .{
+            .x = around.x,
+            .y = self.whole.h +| away +| line *| @as(c_int, @intCast(i)),
+            .w = around.w,
+            .h = line,
+        });
+    }
 };
+
+/// Whether the node is text that's out of view and can be scrolled to (§7.7).
+fn isScrolledOut(node: *const osc508.Node, by_id: *const Nodes) bool {
+    if (isBounded(node, by_id)) return false;
+    for (node.actions) |name| if (eql(name, "scroll_into_view")) return true;
+    return false;
+}
 
 /// Whether the node or anything below it says where it is.
 fn isBounded(node: *const osc508.Node, by_id: *const Nodes) bool {
@@ -2748,6 +2824,43 @@ test "a node without bounds in it is where the one around it is" {
     // Nothing around these says where it is.
     try testing.expectEqual(whole, frames.get(5).?);
     try testing.expectEqual(whole, frames.get(7).?);
+}
+
+test "text that's out of view is outside the window, in order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const scroll: []const []const u8 = &.{"scroll_into_view"};
+    const nodes = [_]osc508.Node{
+        .{ .id = 1, .role = "group", .children = &.{ 2, 8 } },
+        .{ .id = 2, .role = "region", .bounds = .{ 0, 1, 20, 2 }, .children = &.{ 3, 4, 5, 6, 7 } },
+        .{ .id = 3, .role = "text", .actions = scroll },
+        .{ .id = 4, .role = "text", .actions = scroll },
+        .{ .id = 5, .role = "text", .bounds = .{ 0, 1, 20, 2 }, .actions = scroll },
+        .{ .id = 6, .role = "text", .actions = scroll },
+        .{ .id = 7, .role = "text" },
+        .{ .id = 8, .role = "textbox", .bounds = .{ 0, 4, 20, 1 } },
+    };
+    const tree: TestTree = try .init(alloc, &nodes);
+    const s = testSnapshot(&nodes, 1, null);
+    const whole: Rect = .{ .w = 800, .h = 600 };
+    const cells: Cells = .init(&s, 1, whole);
+    var frames: std.AutoHashMapUnmanaged(u32, Rect) = .empty;
+    _ = try cells.frameOf(alloc, 1, whole, &tree.by_id, &tree.shown, &frames);
+    const region = frames.get(2).?;
+    const shown = frames.get(5).?;
+    try cells.placeOutside(alloc, 1, 650, &tree.by_id, &tree.shown, &frames);
+
+    const first = frames.get(3).?;
+    const second = frames.get(4).?;
+    try testing.expectEqual(first.y + first.h, second.y);
+    try testing.expectEqual(@as(c_int, -650), second.y + second.h);
+    try testing.expectEqual(@as(c_int, 1250), frames.get(6).?.y);
+    try testing.expectEqual(region.w, first.w);
+    // What's in view stays, and so does what can't be scrolled to.
+    try testing.expectEqual(shown, frames.get(5).?);
+    try testing.expectEqual(region, frames.get(2).?);
+    try testing.expectEqual(region, frames.get(7).?);
 }
 
 test "the focus is the current item, except from a text field" {
