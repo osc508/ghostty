@@ -30,6 +30,7 @@ const CoreSurface = @import("../../../Surface.zig");
 const Snapshot = CoreSurface.SemanticTreeSnapshot;
 const Headers = @import("surface_semantic_headers.zig").News;
 const semantic_text = @import("surface_semantic_text.zig");
+const semantic_reader = @import("surface_semantic_reader.zig");
 const i18n = @import("../../../os/i18n.zig");
 
 const log = std.log.scoped(.gtk_ghostty_semantic_tree);
@@ -63,6 +64,9 @@ live: std.AutoHashMapUnmanaged(u32, LiveText) = .empty,
 
 /// The name and description of the node that the user is at.
 name: ?Name = null,
+
+/// Where a screen reader is, if it says so.
+reader: semantic_reader.Place = .{},
 
 /// What the description of the focused node had as it got the focus, if it's a
 /// combo box that one can type in. Both texts are owned.
@@ -163,6 +167,7 @@ const CaretText = struct {
 };
 
 pub fn deinit(self: *Presenter, alloc: Allocator) void {
+    semantic_reader.unfollow(&self.reader);
     if (self.refresh_source) |id| {
         if (glib.Source.remove(id) == 0) log.warn("unable to remove the refresh source", .{});
     }
@@ -297,6 +302,15 @@ pub fn focusChanged(self: *Presenter, surface: *Surface) void {
 //---------------------------------------------------------------
 // Updates
 
+/// A screen reader got to this node, or to something else. It's scrolled to
+/// once each time, or a user who scrolls on would be pulled back.
+pub fn readerAt(self: *Presenter, node: ?u32) void {
+    if (self.reader.node == node) return;
+    self.reader.node = node;
+    const at = self.nodes.get(node orelse return) orelse return;
+    _ = at.ask(.{ .standard = .scroll_into_view });
+}
+
 const Nodes = std.AutoHashMapUnmanaged(u32, *const osc508.Node);
 const Ids = std.AutoHashMapUnmanaged(u32, void);
 
@@ -339,7 +353,10 @@ fn refresh(self: *Presenter, surface: *Surface) !void {
     var by_id: Nodes = .empty;
     var parent_of: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     if (snap) |s| {
-        for (s.tree.nodes) |*node| try by_id.put(tmp, node.id, node);
+        for (s.tree.nodes) |*node| {
+            try by_id.put(tmp, node.id, node);
+            if (lists(node, .scroll_into_view)) semantic_reader.follow(surface, &self.reader);
+        }
         for (s.tree.nodes) |*node| for (node.children) |child| {
             try parent_of.put(tmp, child, node.id);
         };
@@ -1854,6 +1871,16 @@ pub const SemanticNode = extern struct {
         iface.f_get_first_accessible_child = &getFirstAccessibleChild;
         iface.f_get_next_accessible_sibling = &getNextAccessibleSibling;
         iface.f_get_bounds = &getBounds;
+        // An older GTK has no room for it.
+        if (gtk_version.atLeast(4, 22, 0)) iface.f_get_accessible_id = &getAccessibleId;
+    }
+
+    /// By which a place that a screen reader says it's at is recognised.
+    fn getAccessibleId(acc: *gtk.Accessible) callconv(.c) ?[*:0]u8 {
+        const self = fromAccessible(acc) orelse return null;
+        const p = self.private();
+        const surface = p.surface orelse return null;
+        return semantic_reader.accessibleId(surface.semanticTree().reader.serial, p.id);
     }
 
     /// The node that this is, or that this stands in for.
@@ -2507,6 +2534,10 @@ const SecretField = extern struct {
         return node.as(gtk.Accessible);
     }
 
+    fn getAccessibleId(acc: *gtk.Accessible) callconv(.c) ?[*:0]u8 {
+        return SemanticNode.getAccessibleId(acc);
+    }
+
     fn initAccessible(iface: *gtk.AccessibleInterface) callconv(.c) void {
         iface.f_get_at_context = &getAtContext;
         iface.f_get_platform_state = &getPlatformState;
@@ -2514,6 +2545,8 @@ const SecretField = extern struct {
         iface.f_get_first_accessible_child = &getFirstAccessibleChild;
         iface.f_get_next_accessible_sibling = &getNextAccessibleSibling;
         iface.f_get_bounds = &getBounds;
+        // An older GTK has no room for it.
+        if (gtk_version.atLeast(4, 22, 0)) iface.f_get_accessible_id = &getAccessibleId;
     }
 
     /// Not until the node has made one, which it does for itself.
