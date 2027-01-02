@@ -110,6 +110,9 @@ extension Ghostty.Action {
         let offset: UInt64
         let len: UInt64
 
+        /// How many rows the user is scrolled back from the end.
+        var rowsBack: Int { max(0, Int(total) - Int(offset) - Int(len)) }
+
         init(c: ghostty_action_scrollbar_s) {
             total = c.total
             offset = c.offset

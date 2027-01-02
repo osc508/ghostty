@@ -178,6 +178,10 @@ pub const Command = union(Key) {
     /// terminal supports the protocol. See `ProgramStatus`.
     program_status: ProgramStatus,
 
+    /// Semantic Tree Protocol (OSC 508). A program describes its interface
+    /// as a tree of controls. See `terminal/osc508`.
+    semantic_tree: SemanticTree,
+
     pub const SemanticPrompt = parsers.semantic_prompt.Command;
     pub const HierarchicalContext = parsers.hierarchical_context.Command;
 
@@ -188,6 +192,8 @@ pub const Command = union(Key) {
     pub const KittyDesktopNotification = parsers.kitty_desktop_notification.OSC;
 
     pub const ProgramStatus = parsers.program_status.Command;
+
+    pub const SemanticTree = parsers.semantic_tree.Command;
 
     pub const Key = LibEnum(
         lib.target,
@@ -222,6 +228,7 @@ pub const Command = union(Key) {
             "kitty_desktop_notification",
             "unknown",
             "program_status",
+            "semantic_tree",
         },
     );
 
@@ -461,6 +468,8 @@ pub const Parser = struct {
         @"19",
         @"21",
         @"22",
+        @"50",
+        @"508",
         @"52",
         @"55",
         @"66",
@@ -556,6 +565,7 @@ pub const Parser = struct {
             .hierarchical_context,
             .unknown,
             .program_status,
+            .semantic_tree,
             => {},
         }
 
@@ -964,6 +974,7 @@ pub const Parser = struct {
 
             .@"5" => switch (c) {
                 ';' => if (self.ensureAllocator()) self.captureTrailing(.fixed),
+                '0' => self.state = .@"50",
                 '2' => self.state = .@"52",
                 '5' => self.state = .@"55",
                 else => self.unknownOrInvalid(c),
@@ -974,6 +985,12 @@ pub const Parser = struct {
                 else => self.unknownOrInvalid(c),
             },
 
+            .@"50" => switch (c) {
+                '8' => self.state = .@"508",
+                else => self.unknownOrInvalid(c),
+            },
+
+            .@"508",
             .@"52",
             .@"66",
             => switch (c) {
@@ -1111,6 +1128,7 @@ pub const Parser = struct {
             .@"3",
             .@"30",
             .@"300",
+            .@"50",
             .@"55",
             .@"552",
             .@"6",
@@ -1164,6 +1182,8 @@ pub const Parser = struct {
             .@"21" => parsers.kitty_color.parse(self, terminator_ch),
 
             .@"22" => parsers.mouse_shape.parse(self, terminator_ch),
+
+            .@"508" => parsers.semantic_tree.parse(self, terminator_ch),
 
             .@"52" => parsers.clipboard_operation.parse(self, terminator_ch),
 

@@ -37,6 +37,10 @@ const Coalesce = struct {
 /// if the running program hasn't already.
 const sync_reset_ms = 1000;
 
+/// How long to wait before looking after an OSC 508 session again if that
+/// failed.
+const semantic_tree_retry_ms = 1000;
+
 /// The number of milliseconds between each movement during selection scrolling.
 const selection_scroll_ms = 15;
 
@@ -72,6 +76,10 @@ coalesce_data: Coalesce = .{},
 sync_reset: xev.Timer,
 sync_reset_c: xev.Completion = .{},
 sync_reset_cancel_c: xev.Completion = .{},
+
+/// This timer runs while a program has an OSC 508 session.
+semantic_tree: xev.Timer,
+semantic_tree_c: xev.Completion = .{},
 
 flags: packed struct {
     /// This is set to true only when an abnormal exit is detected. It
@@ -112,6 +120,9 @@ pub fn init(
     var sync_reset_h = try xev.Timer.init();
     errdefer sync_reset_h.deinit();
 
+    var semantic_tree_h = try xev.Timer.init();
+    errdefer semantic_tree_h.deinit();
+
     return Thread{
         .alloc = alloc,
         .loop = loop,
@@ -119,6 +130,7 @@ pub fn init(
         .scroll = scroll_h,
         .coalesce = coalesce_h,
         .sync_reset = sync_reset_h,
+        .semantic_tree = semantic_tree_h,
     };
 }
 
@@ -128,6 +140,7 @@ pub fn deinit(self: *Thread) void {
     self.scroll.deinit();
     self.coalesce.deinit();
     self.sync_reset.deinit();
+    self.semantic_tree.deinit();
     self.stop.deinit();
     self.loop.deinit();
 }
@@ -348,6 +361,7 @@ fn drainMailbox(
                 try io.kittyClipboardGrant(v.pw, .write);
             },
             .start_synchronized_output => self.startSynchronizedOutput(cb),
+            .semantic_tree_started => self.semanticTreePoll(cb),
             .linefeed_mode => |v| self.flags.linefeed_mode = v,
             .focused => |v| try io.focusGained(data, v),
             .write_small => |v| try io.queueWrite(
@@ -424,7 +438,44 @@ fn syncResetCallback(
     };
 
     const cb = cb_ orelse return .disarm;
-    cb.io.resetSynchronizedOutput();
+    cb.io.resetSynchronizedOutput(&cb.data) catch |err| {
+        log.warn("error resetting synchronized output err={}", .{err});
+    };
+    return .disarm;
+}
+
+fn semanticTreePoll(self: *Thread, cb: *CallbackData) void {
+    const delay = cb.io.semanticTreePoll(&cb.data) catch |err| delay: {
+        log.warn("error polling the semantic tree session err={}", .{err});
+        break :delay semantic_tree_retry_ms;
+    } orelse return;
+    if (self.semantic_tree_c.state() == .active) return;
+    self.semantic_tree.run(
+        &self.loop,
+        &self.semantic_tree_c,
+        delay,
+        CallbackData,
+        cb,
+        semanticTreeCallback,
+    );
+}
+
+fn semanticTreeCallback(
+    cb_: ?*CallbackData,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| switch (err) {
+        error.Canceled => {},
+        else => {
+            log.warn("error during semantic tree callback err={}", .{err});
+            return .disarm;
+        },
+    };
+
+    const cb = cb_ orelse return .disarm;
+    cb.self.semanticTreePoll(cb);
     return .disarm;
 }
 

@@ -157,6 +157,14 @@ pub const Message = union(enum) {
     /// Selected search index change
     search_selected: ?usize,
 
+    /// A frame changed the screen or the cursor. Only sent once an
+    /// accessibility client has read the surface.
+    accessibility_changed,
+
+    /// The program's OSC 508 tree changed, or it has something to
+    /// announce.
+    semantic_tree_changed,
+
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
 

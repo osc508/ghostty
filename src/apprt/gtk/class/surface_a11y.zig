@@ -39,6 +39,10 @@ cache_stale: bool = false,
 
 check_source: ?c_uint = null,
 
+/// Checks again once a program that is starting has had time to describe
+/// its interface.
+hold_source: ?c_uint = null,
+
 /// True while change events are sent. GTK reads the removed text from
 /// the cache during that time.
 emitting: bool = false,
@@ -57,6 +61,11 @@ pub fn deinit(self: *A11y, alloc: Allocator) void {
     if (self.check_source) |id| {
         if (glib.Source.remove(id) == 0) {
             log.warn("unable to remove the a11y check source", .{});
+        }
+    }
+    if (self.hold_source) |id| {
+        if (glib.Source.remove(id) == 0) {
+            log.warn("unable to remove the a11y hold source", .{});
         }
     }
     self.cache.deinit(alloc);
@@ -101,6 +110,14 @@ fn checkFrame(ud: ?*anyopaque) callconv(.c) c_int {
     const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
     const self = surface.a11y();
     self.check_source = null;
+    self.notifyIfChanged(surface);
+    return 0;
+}
+
+fn holdEnded(ud: ?*anyopaque) callconv(.c) c_int {
+    const surface: *Surface = @ptrCast(@alignCast(ud orelse return 0));
+    const self = surface.a11y();
+    self.hold_source = null;
     self.notifyIfChanged(surface);
     return 0;
 }
@@ -217,6 +234,7 @@ fn caret(self: *A11y) c_uint {
 /// The cached text, built first if needed.
 fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
     self.active = true;
+    surface.semanticTree().noteQuery(surface);
 
     // While events are sent, GTK reads the old text from the cache.
     if (self.emitting) return self.cache.text.items;
@@ -228,7 +246,7 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
         (self.check_source == null and !self.painted(surface)))
     {
         const core_surface = surface.core() orelse return null;
-        self.cached = buildSnapshot(core_surface, &self.cache);
+        self.cached = buildSnapshot(surface, core_surface, &self.cache);
         self.cache_stale = false;
         if (!self.cached) return null;
     }
@@ -237,10 +255,19 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
 }
 
 /// Build the snapshot under the renderer mutex. False on failure.
+///
+/// It's empty while the program describes its interface instead. The nodes
+/// have the text then, and having it here too would say everything twice.
 fn buildSnapshot(
+    surface: *Surface,
     core_surface: *CoreSurface,
     snap: *a11y.text.Snapshot,
 ) bool {
+    if (surface.semanticTree().replaces_text) {
+        snap.clear();
+        return true;
+    }
+
     const alloc = Application.default().allocator();
 
     core_surface.renderer_state.mutex.lockUncancelable(global.io());
@@ -264,7 +291,22 @@ fn notifyIfChanged(self: *A11y, surface: *Surface) void {
     if (!self.cached) return;
 
     const core_surface = surface.core() orelse return;
-    if (!buildSnapshot(core_surface, &self.scratch)) {
+
+    // A tree that came along with this text goes first, and then the text
+    // isn't news.
+    surface.semanticTree().flush(surface);
+
+    const hold = core_surface.semanticTreeTextHold();
+    if (hold > 0) {
+        if (self.hold_source == null) self.hold_source = glib.timeoutAdd(
+            @intCast(hold + 1),
+            holdEnded,
+            surface,
+        );
+        return;
+    }
+
+    if (!buildSnapshot(surface, core_surface, &self.scratch)) {
         self.cache_stale = true;
         return;
     }

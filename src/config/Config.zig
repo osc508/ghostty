@@ -3964,6 +3964,17 @@ term: []const u8 = "xterm-ghostty",
 /// running. Defaults to an empty string if not set.
 @"enquiry-response": []const u8 = "",
 
+/// Whether programs may describe their interface to assistive technology,
+/// such as screen readers, with the Semantic Tree Protocol (OSC 508). Programs
+/// are only asked for a description while something is there to read it.
+///
+/// If this is `false`, programs are told that the protocol isn't supported,
+/// and assistive technology reads the text on the screen instead.
+///
+/// This can be changed at runtime. Turning it off drops what running programs
+/// have sent, and they have to be restarted after turning it back on.
+@"semantic-tree": bool = true,
+
 /// Configures the low-level API to use for async IO, eventing, etc.
 ///
 /// Most users should leave this set to `auto`. This will automatically detect

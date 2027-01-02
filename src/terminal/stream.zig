@@ -16,6 +16,7 @@ const csi = @import("csi.zig");
 const kitty = @import("kitty.zig");
 const modes = @import("modes.zig");
 const osc = @import("osc.zig");
+const osc508 = @import("osc508/main.zig");
 const sgr = @import("sgr.zig");
 const continuationpkg = @import("stream_continuation.zig");
 const UTF8Decoder = @import("UTF8Decoder.zig");
@@ -143,6 +144,8 @@ pub const Action = union(Key) {
     forward_index,
     insert_columns: usize,
     delete_columns: usize,
+    semantic_tree: SemanticTree,
+    semantic_tree_mode: SemanticTreeMode,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -256,6 +259,8 @@ pub const Action = union(Key) {
             "forward_index",
             "insert_columns",
             "delete_columns",
+            "semantic_tree",
+            "semantic_tree_mode",
         },
     );
 
@@ -564,7 +569,27 @@ pub const Action = union(Key) {
     pub const KittyDnd = osc.Command.KittyDndProtocol;
 
     pub const ProgramStatus = osc.Command.ProgramStatus;
+
+    pub const SemanticTree = osc.Command.SemanticTree;
+
+    /// One of the OSC 508 modes was set or reset. These aren't in
+    /// `modes.Mode` because they follow a session, which can end on its
+    /// own. Queries for them arrive as `request_mode_unknown`.
+    pub const SemanticTreeMode = struct {
+        pub const C = void;
+
+        mode: osc508.Endpoint.Mode,
+        enabled: bool,
+
+        pub fn cval(_: SemanticTreeMode) SemanticTreeMode.C {
+            return {};
+        }
+    };
 };
+
+fn semanticTreeMode(value: u16, ansi_mode: bool) ?osc508.Endpoint.Mode {
+    return if (ansi_mode) null else .fromInt(value);
+}
 
 /// Returns a type that can process a stream of tty control characters.
 /// This will call the `vt` function on type T with the following signature:
@@ -2286,6 +2311,8 @@ pub fn Stream(comptime H: type) type {
                     for (input.params) |mode_int| {
                         if (modes.modeFromInt(mode_int, ansi_mode)) |mode| {
                             self.handler.vt(.set_mode, .{ .mode = mode });
+                        } else if (semanticTreeMode(mode_int, ansi_mode)) |mode| {
+                            self.handler.vt(.semantic_tree_mode, .{ .mode = mode, .enabled = true });
                         } else {
                             logUnsupportedOnce("unimplemented mode: {}", .{mode_int}, mode_int);
                         }
@@ -2307,6 +2334,8 @@ pub fn Stream(comptime H: type) type {
                     for (input.params) |mode_int| {
                         if (modes.modeFromInt(mode_int, ansi_mode)) |mode| {
                             self.handler.vt(.reset_mode, .{ .mode = mode });
+                        } else if (semanticTreeMode(mode_int, ansi_mode)) |mode| {
+                            self.handler.vt(.semantic_tree_mode, .{ .mode = mode, .enabled = false });
                         } else {
                             logUnsupportedOnce("unimplemented mode: {}", .{mode_int}, mode_int);
                         }
@@ -3114,6 +3143,10 @@ pub fn Stream(comptime H: type) type {
 
                 .program_status => |v| {
                     self.handler.vt(.program_status, v);
+                },
+
+                .semantic_tree => |v| {
+                    self.handler.vt(.semantic_tree, v);
                 },
 
                 .unknown => |v| {
@@ -4317,6 +4350,36 @@ test "stream: XTCHECKSUM dispatch" {
             try testing.expectEqual(0, s.handler.calls);
         }
     }
+}
+
+test "stream: OSC 508 dispatch" {
+    const H = struct {
+        modes_set: [3]?bool = @splat(null),
+        payload: [16]u8 = undefined,
+        payload_len: ?usize = null,
+
+        pub fn deinit(_: *@This()) void {}
+
+        pub fn vt(self: *@This(), comptime action: Action.Tag, value: Action.Value(action)) void {
+            switch (action) {
+                .semantic_tree_mode => self.modes_set[@backingInt(value.mode) - 2508] = value.enabled,
+                .semantic_tree => {
+                    @memcpy(self.payload[0..value.payload.len], value.payload);
+                    self.payload_len = value.payload.len;
+                },
+                else => {},
+            }
+        }
+    };
+
+    var s: Stream(H) = .init(.{ .allocator = testing.allocator, .handler = .{} });
+    defer s.deinit();
+    s.nextSlice("\x1b[2508h\x1b[?2507h\x1b[?2511h");
+    try testing.expectEqual(@as([3]?bool, @splat(null)), s.handler.modes_set);
+    s.nextSlice("\x1b[?2508;2509h\x1b[?2510l");
+    try testing.expectEqual([3]?bool{ true, true, false }, s.handler.modes_set);
+    s.nextSlice("\x1b]508;t=update:f=1;eyJ9\x1b\\");
+    try testing.expectEqualStrings("eyJ9", s.handler.payload[0..s.handler.payload_len.?]);
 }
 
 test "stream: DECRQM dispatch" {

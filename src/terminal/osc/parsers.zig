@@ -18,6 +18,7 @@ pub const program_status = @import("parsers/program_status.zig");
 pub const report_pwd = @import("parsers/report_pwd.zig");
 pub const rxvt_extension = @import("parsers/rxvt_extension.zig");
 pub const semantic_prompt = @import("parsers/semantic_prompt.zig");
+pub const semantic_tree = @import("parsers/semantic_tree.zig");
 pub const unknown = @import("parsers/unknown.zig");
 
 test {

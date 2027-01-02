@@ -33,6 +33,12 @@ preedit: ?Preedit = null,
 /// need about the mouse.
 mouse: Mouse = .{},
 
+/// True once an accessibility client has read text of this surface.
+/// While set, the renderer tells the surface about frames that changed the
+/// screen or the cursor. It is never cleared, since the apprts are not told
+/// when clients go away.
+accessibility_active: bool = false,
+
 /// The number of threads currently waiting to acquire `mutex` via
 /// `lockDemand`. This is not protected by the mutex; it is read by
 /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to

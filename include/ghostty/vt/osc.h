@@ -105,6 +105,12 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * instead (see GhosttyTerminalProgramStatus).
    */
   GHOSTTY_OSC_COMMAND_PROGRAM_STATUS = 28,
+
+  /**
+   * A Semantic Tree Protocol message (OSC 508), which a program sends to
+   * describe its interface. The OSC parser only identifies this command.
+   */
+  GHOSTTY_OSC_COMMAND_SEMANTIC_TREE = 29,
   GHOSTTY_OSC_COMMAND_TYPE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyOscCommandType;
 
